@@ -2,6 +2,8 @@ package com.udunus.dexplus.hooks;
 
 import android.app.Application;
 import android.app.Notification;
+import android.app.NotificationManager;
+import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
@@ -10,6 +12,7 @@ import android.content.res.Configuration;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.hardware.display.DisplayManager;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Parcelable;
@@ -130,6 +133,48 @@ public final class LauncherDexTaskbarHook {
             return new int[1];
         }
     };
+    private static final ThreadLocal<int[]> EXTERNAL_STATUS_CLICK_DEPTH = new ThreadLocal<int[]>() {
+        @Override
+        protected int[] initialValue() {
+            return new int[1];
+        }
+    };
+    private static final ThreadLocal<int[]> ALLOW_INSIGNIFICANT_DEPTH = new ThreadLocal<int[]>() {
+        @Override
+        protected int[] initialValue() {
+            return new int[1];
+        }
+    };
+    private static final ThreadLocal<long[]> PANEL_TOGGLE_STACK = newFlagStack();
+    private static final ThreadLocal<long[]> STATUS_CLICK_EXT_STACK = newFlagStack();
+    private static final ThreadLocal<long[]> VM_INSIG_STACK = newFlagStack();
+    private static final ThreadLocal<long[]> REPO_INSIG_STACK = newFlagStack();
+
+    private static ThreadLocal<long[]> newFlagStack() {
+        return new ThreadLocal<long[]>() {
+            @Override
+            protected long[] initialValue() {
+                return new long[2]; // [0] = depth, [1] = bitmask
+            }
+        };
+    }
+
+    private static void pushFlag(ThreadLocal<long[]> stack, boolean value) {
+        long[] s = stack.get();
+        s[1] = (s[1] << 1) | (value ? 1L : 0L);
+        s[0]++;
+    }
+
+    private static boolean popFlag(ThreadLocal<long[]> stack) {
+        long[] s = stack.get();
+        if (s[0] <= 0L) {
+            return false;
+        }
+        boolean val = (s[1] & 1L) != 0L;
+        s[1] >>>= 1;
+        s[0]--;
+        return val;
+    }
     private static volatile boolean lastStatusClickBuiltIn = true;
     private static volatile long lastStatusClickMs;
     private static volatile Method motionEventGetDisplayIdMethod;
@@ -262,8 +307,12 @@ public final class LauncherDexTaskbarHook {
     private static volatile boolean loggedNotifAccess;
     private static volatile boolean loggedNotifRefresh;
     private static volatile boolean loggedListener;
+    private static volatile boolean loggedListenerBind;
+    private static volatile boolean loggedUnbindGuard;
     private static volatile boolean rebindRequested;
+    private static volatile long lastBindAttemptMs;
     private static volatile int notifPublishTries;
+    private static volatile String resolvedPanelManagerClass = "p4.f";
     private static final WeakHashMap<View, Integer> BATTERY_FIX_TRIES = new WeakHashMap<View, Integer>();
     private static final WeakHashMap<View, WeakReference<TextView>> NOTIFICATION_BADGES =
             new WeakHashMap<View, WeakReference<TextView>>();
@@ -274,6 +323,8 @@ public final class LauncherDexTaskbarHook {
             Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<Object, Boolean>()));
     private static final Map<Object, WeakReference<Object>> PANEL_PROVIDER_MANAGERS =
             Collections.synchronizedMap(new WeakHashMap<Object, WeakReference<Object>>());
+    private static final Map<Object, Boolean> PANEL_MANAGER_BUILTIN_CACHE =
+            Collections.synchronizedMap(new WeakHashMap<Object, Boolean>());
     private static final Set<Object> OPENED_PANELS =
             Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<Object, Boolean>()));
     private static volatile WeakReference<Object> lastPanelManagerRef;
@@ -1271,23 +1322,55 @@ public final class LauncherDexTaskbarHook {
                 now = "";
             }
             String next = withListener(now, component, on);
-            if (next.equals(now)) {
-                return;
+            if (!next.equals(now)) {
+                boolean wrote = Settings.Secure.putString(
+                        context.getContentResolver(), "enabled_notification_listeners", next);
+                if (wrote) {
+                    rebindRequested = false;
+                    if (!loggedNotifAccess) {
+                        loggedNotifAccess = true;
+                        XposedBridge.log(TAG + ": notification listener " + (on ? "enabled" : "removed"));
+                    }
+                }
             }
-            boolean wrote = Settings.Secure.putString(
-                    context.getContentResolver(), "enabled_notification_listeners", next);
-            if (!wrote) {
-                return;
-            }
-            rebindRequested = false;
-            if (!loggedNotifAccess) {
-                loggedNotifAccess = true;
-                XposedBridge.log(TAG + ": notification listener " + (on ? "enabled" : "removed"));
-            }
-            if (on) {
-                requestNotificationRebind();
+            if (on && dexListener == null) {
+                bindDexNotificationListener(context);
             }
         } catch (Throwable ignored) {}
+    }
+
+    private static void bindDexNotificationListener(Context context) {
+        if (context == null || dexListener != null) {
+            return;
+        }
+        long now = SystemClock.uptimeMillis();
+        if (now - lastBindAttemptMs < 3000L && lastBindAttemptMs != 0L) {
+            return;
+        }
+        lastBindAttemptMs = now;
+        try {
+            NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) {
+                int userId = Process.myUid() / 100000;
+                try {
+                    Method getMyUser = android.os.UserHandle.class.getMethod("semGetMyUserId");
+                    Object u = getMyUser.invoke(null);
+                    if (u instanceof Integer) {
+                        userId = ((Integer) u).intValue();
+                    }
+                } catch (Throwable ignored) {}
+                Method bind = nm.getClass().getMethod("semBindNotificationListener", ComponentName.class, int.class);
+                bind.invoke(nm, new ComponentName(LAUNCHER, DEX_LISTENER), Integer.valueOf(userId));
+                if (!loggedListenerBind) {
+                    loggedListenerBind = true;
+                    XposedBridge.log(TAG + ": bound DeX notification listener via semBindNotificationListener");
+                }
+            }
+        } catch (Throwable error) {
+            try {
+                NotificationListenerService.requestRebind(new ComponentName(LAUNCHER, DEX_LISTENER));
+            } catch (Throwable ignored) {}
+        }
     }
 
     private static String withListener(String current, String component, boolean on) {
@@ -1584,13 +1667,17 @@ public final class LauncherDexTaskbarHook {
                 ? resolved.notificationPublishMethod : "f";
         String panelMgrCls = (resolved != null && resolved.dexPanelManagerClass != null)
                 ? resolved.dexPanelManagerClass : "p4.f";
+        resolvedPanelManagerClass = panelMgrCls;
         String panelEnumCls = (resolved != null && resolved.dexPanelEnumClass != null)
                 ? resolved.dexPanelEnumClass : "p4.c";
 
         XC_MethodHook statusBindingHook = new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
-                if (!isBuiltInBinding(param.thisObject)) {
+                // Record display ownership for BOTH built-in and external DexPanelManager instances
+                // so external clicks are never misclassified as built-in.
+                boolean builtIn = isBuiltInBindingAndRecordPanelManager(param.thisObject, null);
+                if (!builtIn) {
                     return;
                 }
                 int attached = attachNamedClicks(
@@ -1658,6 +1745,8 @@ public final class LauncherDexTaskbarHook {
                 } else if (publishMethod.equals(mName) && params[0].isEnum()) {
                     XposedBridge.hookMethod(method, PUBLISH_NOTIFICATIONS);
                     hooked++;
+                } else if (Intent.class == params[0] && method.getReturnType() == void.class) {
+                    XposedBridge.hookMethod(method, ALLOW_ONGOING_ACTIVITY_NOTIFICATION);
                 }
             }
             if (hooked == 0) {
@@ -1673,10 +1762,13 @@ public final class LauncherDexTaskbarHook {
                     }
                 }
             }
+            hookRepoBroadcastReceiver(repo);
             XposedBridge.log(TAG + ": notification count hooks " + hooked);
         } catch (Throwable error) {
             XposedBridge.log(TAG + ": could not hook notification count: " + error);
         }
+        hookBuiltInNotificationParity(loader);
+        hookNotificationUnbindGuard();
         try {
             Class<?> listener = Class.forName(
                     "com.honeyspace.ui.honeypots.dexpanel.notification.external.NotificationListener",
@@ -1732,6 +1824,7 @@ public final class LauncherDexTaskbarHook {
                 protected void beforeHookedMethod(MethodHookParam param) {
                     boolean builtInPanel = isPanelManagerBuiltIn(param.thisObject);
                     if (!builtInPanel) {
+                        pushFlag(PANEL_TOGGLE_STACK, false);
                         return;
                     }
                     lastPanelManagerRef = new WeakReference<Object>(param.thisObject);
@@ -1741,18 +1834,23 @@ public final class LauncherDexTaskbarHook {
                         if ("NOTIFICATION".equals(panelName) || "QUICK_SETTINGS".equals(panelName)) {
                             closeOpenDexPanels(param.thisObject);
                             expandSystemShade("QUICK_SETTINGS".equals(panelName));
+                            pushFlag(PANEL_TOGGLE_STACK, false);
                             param.setResult(null);
                             return;
                         }
                     }
                     DEX_UI_DEPTH.get()[0]++;
                     DEX_UI_BUILTIN_DEPTH.get()[0]++;
+                    pushFlag(PANEL_TOGGLE_STACK, true);
                     fillPanelList(param.thisObject);
                     startPanelServices(param.thisObject);
                 }
 
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
+                    if (!popFlag(PANEL_TOGGLE_STACK)) {
+                        return;
+                    }
                     int[] d1 = DEX_UI_DEPTH.get();
                     if (d1[0] > 0) d1[0]--;
                     int[] d2 = DEX_UI_BUILTIN_DEPTH.get();
@@ -1767,10 +1865,330 @@ public final class LauncherDexTaskbarHook {
         }
     }
 
+    private static void hookNotificationUnbindGuard() {
+        try {
+            XposedHelpers.findAndHookMethod(
+                    NotificationManager.class,
+                    "semUnBindNotificationListener",
+                    ComponentName.class,
+                    int.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            if (param.args == null || param.args.length == 0
+                                    || !(param.args[0] instanceof ComponentName)) {
+                                return;
+                            }
+                            ComponentName cn = (ComponentName) param.args[0];
+                            if (!DEX_LISTENER.equals(cn.getClassName())) {
+                                return;
+                            }
+                            // Disconnecting an external monitor calls semUnBindNotificationListener on the
+                            // shared DeX NotificationListener; keep it bound while Internal DeX (or another
+                            // external display) still needs live notifications.
+                            if (taskbarModsOn() || hasActiveExternalDisplay()) {
+                                param.setResult(null);
+                                if (!loggedUnbindGuard) {
+                                    loggedUnbindGuard = true;
+                                    XposedBridge.log(TAG + ": kept DeX notification listener bound while desktop mode is active");
+                                }
+                            }
+                        }
+                    });
+        } catch (Throwable ignored) {}
+    }
+
+    private static void hookBuiltInNotificationParity(ClassLoader loader) {
+        // Include minimized/silent ("INSIGNIFICANT") notifications on Internal DeX so the built-in
+        // taskbar badge and notification panel match the standard Android shade.
+        try {
+            Class<?> vmCls = Class.forName(
+                    "com.honeyspace.ui.honeypots.dexpanel.notification.viewmodel.NotificationViewModel",
+                    false, loader);
+            for (Method m : vmCls.getDeclaredMethods()) {
+                if ("b".equals(m.getName()) && m.getParameterTypes().length == 0
+                        && m.getReturnType() == void.class) {
+                    XposedBridge.hookMethod(m, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            boolean allow = taskbarModsOn() && isNotificationVmBuiltIn(param.thisObject);
+                            pushFlag(VM_INSIG_STACK, allow);
+                            if (allow) {
+                                ALLOW_INSIGNIFICANT_DEPTH.get()[0]++;
+                            }
+                        }
+
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            if (popFlag(VM_INSIG_STACK)) {
+                                int[] d = ALLOW_INSIGNIFICANT_DEPTH.get();
+                                if (d[0] > 0) d[0]--;
+                            }
+                        }
+                    });
+                    break;
+                }
+            }
+        } catch (Throwable ignored) {}
+        try {
+            XposedHelpers.findAndHookMethod(
+                    "com.honeyspace.ui.honeypots.dexpanel.notification.domain.model.NotificationData",
+                    loader,
+                    "getGroupKey",
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            if (ALLOW_INSIGNIFICANT_DEPTH.get()[0] <= 0) {
+                                return;
+                            }
+                            Object res = param.getResult();
+                            if (res instanceof String && ((String) res).contains("INSIGNIFICANT")) {
+                                param.setResult(((String) res).replace("INSIGNIFICANT", "DEXPLUS_MINIMIZED"));
+                            }
+                        }
+                    });
+        } catch (Throwable ignored) {}
+    }
+
+    private static void hookRepoBroadcastReceiver(final Class<?> repoClass) {
+        try {
+            Class<?> receiverClass = null;
+            for (Field f : repoClass.getDeclaredFields()) {
+                if (!Modifier.isStatic(f.getModifiers())
+                        && BroadcastReceiver.class.isAssignableFrom(f.getType())) {
+                    receiverClass = f.getType();
+                    break;
+                }
+            }
+            if (receiverClass == null) {
+                return;
+            }
+            Method onReceive = receiverClass.getDeclaredMethod("onReceive", Context.class, Intent.class);
+            XposedBridge.hookMethod(onReceive, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (!taskbarModsOn() || param.args == null || param.args.length < 2
+                            || !(param.args[1] instanceof Intent)) {
+                        return;
+                    }
+                    Object owner = findFieldByInstance(param.thisObject, repoClass);
+                    if (owner == null || !isNotificationRepoBuiltIn(owner)) {
+                        return;
+                    }
+                    Intent patched = cloneIntentWithoutOngoingStyle((Intent) param.args[1]);
+                    if (patched != null) {
+                        param.args[1] = patched;
+                    }
+                }
+            });
+        } catch (Throwable ignored) {}
+    }
+
+    private static Object findFieldByInstance(Object target, Class<?> expectedType) {
+        if (target == null || expectedType == null) return null;
+        Object fast = field(target, "b");
+        if (expectedType.isInstance(fast)) {
+            return fast;
+        }
+        Class<?> type = target.getClass();
+        while (type != null && type != Object.class) {
+            for (Field f : type.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())) continue;
+                try {
+                    f.setAccessible(true);
+                    Object v = f.get(target);
+                    if (expectedType.isInstance(v)) {
+                        return v;
+                    }
+                } catch (Throwable ignored) {}
+            }
+            type = type.getSuperclass();
+        }
+        return null;
+    }
+
+    @SuppressWarnings("deprecation")
+    private static Intent cloneIntentWithoutOngoingStyle(Intent intent) {
+        if (intent == null) return null;
+        String action = intent.getAction();
+        if ("ACTION_NOTIFICATION_LISTENER_CONNECTED".equals(action)) {
+            Parcelable[] raw = intent.getParcelableArrayExtra("data");
+            if (raw == null || raw.length == 0) {
+                return null;
+            }
+            boolean changed = false;
+            StatusBarNotification[] copyArr = new StatusBarNotification[raw.length];
+            for (int i = 0; i < raw.length; i++) {
+                if (raw[i] instanceof StatusBarNotification) {
+                    StatusBarNotification sbn = (StatusBarNotification) raw[i];
+                    StatusBarNotification cleared = cloneSbnWithoutOngoingStyle(sbn);
+                    if (cleared != sbn) {
+                        changed = true;
+                    }
+                    copyArr[i] = cleared;
+                }
+            }
+            if (!changed) {
+                return null;
+            }
+            Intent copy = new Intent(intent);
+            copy.putExtra("data", copyArr);
+            return copy;
+        }
+        if ("ACTION_NOTIFICATION_POSTED".equals(action)) {
+            Parcelable p = intent.getParcelableExtra("data");
+            if (p instanceof StatusBarNotification) {
+                StatusBarNotification sbn = (StatusBarNotification) p;
+                StatusBarNotification cleared = cloneSbnWithoutOngoingStyle(sbn);
+                if (cleared != sbn) {
+                    Intent copy = new Intent(intent);
+                    copy.putExtra("data", cleared);
+                    return copy;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static StatusBarNotification cloneSbnWithoutOngoingStyle(StatusBarNotification sbn) {
+        if (sbn == null || sbn.getNotification() == null || sbn.getNotification().extras == null) {
+            return sbn;
+        }
+        if (sbn.getNotification().extras.getInt("android.ongoingActivityNoti.style", 0) <= 0) {
+            return sbn;
+        }
+        try {
+            StatusBarNotification copy = sbn.clone();
+            if (copy != null && copy.getNotification() != null && copy.getNotification().extras != null) {
+                copy.getNotification().extras.putInt("android.ongoingActivityNoti.style", 0);
+                return copy;
+            }
+        } catch (Throwable ignored) {}
+        return sbn;
+    }
+
+    private static final XC_MethodHook ALLOW_ONGOING_ACTIVITY_NOTIFICATION = new XC_MethodHook() {
+        @Override
+        protected void beforeHookedMethod(MethodHookParam param) {
+            if (!taskbarModsOn() || param.args == null || param.args.length == 0
+                    || !(param.args[0] instanceof Intent)) {
+                return;
+            }
+            if (!isNotificationRepoBuiltIn(param.thisObject)) {
+                return;
+            }
+            try {
+                Intent patched = cloneIntentWithoutOngoingStyle((Intent) param.args[0]);
+                if (patched != null) {
+                    param.args[0] = patched;
+                }
+            } catch (Throwable ignored) {}
+        }
+    };
+
+    private static boolean isNotificationRepoBuiltIn(Object repo) {
+        if (repo == null) return true;
+        try {
+            // F4.h field "k" is LL4/b (headsUpComponent extends p4.e), whose windowContext is display-scoped.
+            Object headsUp = field(repo, "k");
+            if (headsUp != null) {
+                Object winCtx = field(headsUp, "windowContext");
+                if (winCtx instanceof Context) {
+                    return isBuiltInDisplay((Context) winCtx);
+                }
+            }
+            Object ctx = field(repo, "c");
+            if (ctx instanceof Context && !(ctx instanceof Application)) {
+                return isBuiltInDisplay((Context) ctx);
+            }
+        } catch (Throwable ignored) {}
+        return true;
+    }
+
+    private static boolean isNotificationVmBuiltIn(Object vm) {
+        if (vm == null) return true;
+        try {
+            Object ctx = field(vm, "c");
+            if (ctx instanceof Context && !(ctx instanceof Application)) {
+                return isBuiltInDisplay((Context) ctx);
+            }
+        } catch (Throwable ignored) {}
+        return true;
+    }
+
+    private static boolean isBuiltInBindingAndRecordPanelManager(Object binding, View clickedView) {
+        boolean builtIn = true;
+        if (clickedView != null && !isBuiltInView(clickedView)) {
+            builtIn = false;
+        }
+        if (builtIn && binding != null && !isBuiltInBinding(binding)) {
+            builtIn = false;
+        }
+        Object vm = findStatusPanelViewModel(binding);
+        if (vm != null) {
+            Object vmCtx = field(vm, "c");
+            if (vmCtx instanceof Context && !(vmCtx instanceof Application)) {
+                if (!isBuiltInDisplay((Context) vmCtx)) {
+                    builtIn = false;
+                }
+            }
+            Object panelMgr = findPanelManagerFromViewModel(vm);
+            if (panelMgr != null) {
+                PANEL_MANAGER_BUILTIN_CACHE.put(panelMgr, Boolean.valueOf(builtIn));
+                if (builtIn) {
+                    lastPanelManagerRef = new WeakReference<Object>(panelMgr);
+                }
+            }
+        }
+        return builtIn;
+    }
+
+    private static Object findStatusPanelViewModel(Object binding) {
+        if (binding == null) return null;
+        Object fast = field(binding, "s");
+        if (fast != null && fast.getClass().getName().endsWith("StatusPanelViewModel")) {
+            return fast;
+        }
+        Class<?> type = binding.getClass();
+        while (type != null && !"androidx.databinding.ViewDataBinding".equals(type.getName())) {
+            for (Field f : type.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())) continue;
+                try {
+                    f.setAccessible(true);
+                    Object v = f.get(binding);
+                    if (v != null && v.getClass().getName().endsWith("StatusPanelViewModel")) {
+                        return v;
+                    }
+                } catch (Throwable ignored) {}
+            }
+            type = type.getSuperclass();
+        }
+        return null;
+    }
+
+    private static Object findPanelManagerFromViewModel(Object vm) {
+        if (vm == null) return null;
+        String targetCls = resolvedPanelManagerClass;
+        Object fast = field(vm, "g");
+        if (fast != null && targetCls.equals(fast.getClass().getName())) {
+            return fast;
+        }
+        return findFieldByType(vm, targetCls, "g");
+    }
+
     private static boolean isPanelManagerBuiltIn(Object manager) {
+        if (EXTERNAL_STATUS_CLICK_DEPTH.get()[0] > 0) {
+            return false;
+        }
         if (manager != null) {
+            Boolean cached = PANEL_MANAGER_BUILTIN_CACHE.get(manager);
+            if (cached != null) {
+                return cached.booleanValue();
+            }
+            // Note: Lp4/f.c is ApplicationContext (display 0) for ALL displays, so only trust
+            // a Context field if it is NOT an Application instance.
             Object ctxObj = findFieldByType(manager, "android.content.Context", "context");
-            if (ctxObj instanceof Context) {
+            if (ctxObj instanceof Context && !(ctxObj instanceof Application)) {
                 try {
                     Display d = ((Context) ctxObj).getDisplay();
                     if (d != null) {
@@ -1779,8 +2197,14 @@ public final class LauncherDexTaskbarHook {
                 } catch (Throwable ignored) {}
             }
         }
-        return (SystemClock.uptimeMillis() - lastStatusClickMs < 1500L)
-                ? lastStatusClickBuiltIn : true;
+        if (SystemClock.uptimeMillis() - lastStatusClickMs < 1500L) {
+            return lastStatusClickBuiltIn;
+        }
+        WeakReference<Object> builtInRef = lastPanelManagerRef;
+        if (manager != null && builtInRef != null && builtInRef.get() == manager) {
+            return true;
+        }
+        return !hasActiveExternalDisplay();
     }
 
     private static volatile long lastShadeTriggerMs;
@@ -1789,22 +2213,27 @@ public final class LauncherDexTaskbarHook {
         @Override
         protected void beforeHookedMethod(MethodHookParam param) {
             if (param.args == null || param.args.length == 0) {
+                pushFlag(STATUS_CLICK_EXT_STACK, false);
                 return;
             }
-            boolean clickedBuiltIn = true;
-            if (param.args.length > 1 && param.args[1] instanceof View) {
-                clickedBuiltIn = isBuiltInView((View) param.args[1]);
-            }
+            View clickedView = (param.args.length > 1 && param.args[1] instanceof View)
+                    ? (View) param.args[1] : null;
+            boolean clickedBuiltIn = isBuiltInBindingAndRecordPanelManager(param.thisObject, clickedView);
             lastStatusClickBuiltIn = clickedBuiltIn;
             lastStatusClickMs = SystemClock.uptimeMillis();
-            if (!clickedBuiltIn || !taskbarModsOn() || !(param.args[0] instanceof Integer)) {
+            if (!clickedBuiltIn) {
+                EXTERNAL_STATUS_CLICK_DEPTH.get()[0]++;
+                pushFlag(STATUS_CLICK_EXT_STACK, true);
+                return;
+            }
+            pushFlag(STATUS_CLICK_EXT_STACK, false);
+            if (!taskbarModsOn() || !(param.args[0] instanceof Integer)) {
                 return;
             }
             // key 1 = Accessibility, key 2 = ScreenCapture, key 3 = Volume,
             // key 4 = Notification, key 5 = QuickSettings, key 6 = Calendar
             int key = ((Integer) param.args[0]).intValue();
-            String entry = (param.args.length > 1 && param.args[1] instanceof View)
-                    ? entryName((View) param.args[1]) : null;
+            String entry = clickedView != null ? entryName(clickedView) : null;
             boolean isNotif = entry != null
                     ? entry.contains("noti")
                     : (key == 4);
@@ -1823,7 +2252,19 @@ public final class LauncherDexTaskbarHook {
                 return;
             }
             if (isNotif) {
-                publishDexNotifications();
+                if (dexListener == null) {
+                    bindDexNotificationListener(appContext);
+                } else {
+                    publishDexNotifications();
+                }
+            }
+        }
+
+        @Override
+        protected void afterHookedMethod(MethodHookParam param) {
+            if (popFlag(STATUS_CLICK_EXT_STACK)) {
+                int[] d = EXTERNAL_STATUS_CLICK_DEPTH.get();
+                if (d[0] > 0) d[0]--;
             }
         }
     };
@@ -1876,6 +2317,23 @@ public final class LauncherDexTaskbarHook {
             if (!taskbarModsOn()) {
                 return;
             }
+            String stateName = (param.args != null && param.args.length > 0 && param.args[0] instanceof Enum)
+                    ? ((Enum<?>) param.args[0]).name() : null;
+            if ("STOP".equals(stateName)) {
+                if (isNotificationRepoBuiltIn(param.thisObject)) {
+                    repoCountActive = false;
+                    if (dexListener != null) {
+                        refreshNotificationCountFromListener(dexListener);
+                    }
+                }
+                return;
+            }
+            if (stateName != null
+                    && !"START".equals(stateName)
+                    && !"CREATE_PANEL".equals(stateName)
+                    && !"SHOW_PANEL".equals(stateName)) {
+                return;
+            }
             publishDexNotifications();
         }
     };
@@ -1885,6 +2343,7 @@ public final class LauncherDexTaskbarHook {
         if (listener == null) {
             if (!rebindRequested) {
                 rebindRequested = true;
+                bindDexNotificationListener(appContext);
                 requestNotificationRebind();
             }
             return;
@@ -1944,22 +2403,27 @@ public final class LauncherDexTaskbarHook {
     private static ArrayList<Object> filterDexNotifications(Object listener, int[] rawOut) throws Exception {
         Object active = listener.getClass().getMethod("getActiveNotifications").invoke(listener);
         Object[] items = active instanceof Object[] ? (Object[]) active : new Object[0];
-        Method allow = null;
+        // NotificationListener.d(StatusBarNotification) returns true when the notification
+        // should be IGNORED (edge_lighting foreground service or another user profile),
+        // and false when it should be KEPT.
+        Method shouldIgnore = null;
         for (Method method : listener.getClass().getDeclaredMethods()) {
             Class<?>[] params = method.getParameterTypes();
-            if ("d".equals(method.getName()) && params.length == 1) {
-                allow = method;
-                allow.setAccessible(true);
+            if ("d".equals(method.getName()) && params.length == 1
+                    && method.getReturnType() == boolean.class
+                    && StatusBarNotification.class.isAssignableFrom(params[0])) {
+                shouldIgnore = method;
+                shouldIgnore.setAccessible(true);
                 break;
             }
         }
-        if (allow == null) {
+        if (shouldIgnore == null) {
             for (Method method : listener.getClass().getDeclaredMethods()) {
                 Class<?>[] params = method.getParameterTypes();
                 if (params.length == 1 && method.getReturnType() == boolean.class
                         && StatusBarNotification.class.isAssignableFrom(params[0])) {
-                    allow = method;
-                    allow.setAccessible(true);
+                    shouldIgnore = method;
+                    shouldIgnore.setAccessible(true);
                     break;
                 }
             }
@@ -1971,7 +2435,7 @@ public final class LauncherDexTaskbarHook {
                 continue;
             }
             raw++;
-            if (allow != null && !Boolean.TRUE.equals(allow.invoke(listener, item))) {
+            if (shouldIgnore != null && Boolean.TRUE.equals(shouldIgnore.invoke(listener, item))) {
                 continue;
             }
             kept.add(item);
@@ -1982,6 +2446,18 @@ public final class LauncherDexTaskbarHook {
         return kept;
     }
 
+    private static boolean isMediaStyleNotification(Notification notif) {
+        if (notif == null || notif.extras == null) {
+            return false;
+        }
+        String tpl = notif.extras.getString("android.template");
+        if (tpl == null) {
+            return false;
+        }
+        return Notification.MediaStyle.class.getName().equals(tpl)
+                || Notification.DecoratedMediaCustomViewStyle.class.getName().equals(tpl);
+    }
+
     private static int countActiveNotifications(ArrayList<Object> items) {
         int count = 0;
         for (Object item : items) {
@@ -1990,8 +2466,13 @@ public final class LauncherDexTaskbarHook {
             }
             if (item instanceof StatusBarNotification) {
                 Notification notif = ((StatusBarNotification) item).getNotification();
-                if (notif != null && (notif.flags & Notification.FLAG_GROUP_SUMMARY) != 0) {
-                    continue;
+                if (notif != null) {
+                    if ((notif.flags & Notification.FLAG_GROUP_SUMMARY) != 0) {
+                        continue;
+                    }
+                    if (isMediaStyleNotification(notif)) {
+                        continue;
+                    }
                 }
             }
             count++;
@@ -2021,6 +2502,7 @@ public final class LauncherDexTaskbarHook {
     };
 
     private static void requestNotificationRebind() {
+        bindDexNotificationListener(appContext);
         try {
             NotificationListenerService.requestRebind(new ComponentName(LAUNCHER, DEX_LISTENER));
         } catch (Throwable ignored) {}
@@ -2028,8 +2510,22 @@ public final class LauncherDexTaskbarHook {
 
     private static final XC_MethodHook NOTIFICATION_COUNT = new XC_MethodHook() {
         @Override
+        protected void beforeHookedMethod(MethodHookParam param) {
+            boolean allow = taskbarModsOn() && isNotificationRepoBuiltIn(param.thisObject);
+            pushFlag(REPO_INSIG_STACK, allow);
+            if (allow) {
+                ALLOW_INSIGNIFICANT_DEPTH.get()[0]++;
+            }
+        }
+
+        @Override
         protected void afterHookedMethod(MethodHookParam param) {
-            if (!taskbarModsOn() || param.args.length == 0) {
+            boolean builtInRepo = popFlag(REPO_INSIG_STACK);
+            if (builtInRepo) {
+                int[] d = ALLOW_INSIGNIFICANT_DEPTH.get();
+                if (d[0] > 0) d[0]--;
+            }
+            if (!taskbarModsOn() || param.args.length == 0 || !builtInRepo) {
                 return;
             }
             int count = countNotifications(param.args[0]);
@@ -2141,6 +2637,8 @@ public final class LauncherDexTaskbarHook {
                         refreshNotificationCountFromListener(listenerSnap);
                     }
                 });
+            } else if (dexListener == null) {
+                bindDexNotificationListener(appContext);
             }
             paintNotificationBadges();
         } catch (Throwable error) {

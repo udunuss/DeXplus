@@ -158,7 +158,18 @@ On Termux, if `d8` is not installed, set `R8_JAR` to an `r8.jar` path; `build.sh
 
 ## Version
 
-`1.3.1-dex` (`versionCode` 10301)
+`1.3.3-dex` (`versionCode` 10303)
+
+### Highlights in `1.3.3-dex`
+
+- **External Display Standard Shade Regression Fix (`v1.3.2` regression):** Fixed a regression introduced in `v1.3.2` where enabling **Use standard notification & Quick Settings shade** also intercepted clicks on external displays and opened the standard Android shade on the built-in screen instead of the external display's DeX panel. Display ownership is now resolved per `DexPanelManager` from display-scoped views/ViewModels rather than `ApplicationContext`.
+- **Built-In Taskbar Notification Parity & Live Listener Binding Fix:** Fixed missing/reduced notifications on the built-in Internal DeX taskbar compared to the standard shade (a regression/filtering issue affecting `v1.3.2`) by fixing the inverted `NotificationListener.d()` filter polarity, binding Samsung's unexported DeX `NotificationListener` via `semBindNotificationListener` (and guarding `semUnBindNotificationListener` on external display disconnect), and lifting stock external-DeX `INSIGNIFICANT` and `android.ongoingActivityNoti.style` suppression on the built-in Internal DeX display only.
+
+### Highlights in `1.3.2-dex`
+
+- **Built-in Notification Pill & DeX Panel DPI Fix:** Heads-up notification pills and DeX popups now scale to native built-in display density instead of falling back to 160dpi external-DeX sizing.
+- **Maximized Window Square Corners Fix:** Keeps maximized and fullscreen windows cleanly square (`0 px`) across built-in and external displays.
+- **JSON Settings Backup/Restore, Power Menu Options & IPC Hardening:** Added JSON export/import backup tools, live hook/display diagnostics, customizable lockscreen-aware power menu actions, extracted `DesktopFileOps` with clipboard/drag-and-drop, signature-protected IPC, and SHA-256 release checksums.
 
 ### Highlights in `1.3.1-dex`
 
