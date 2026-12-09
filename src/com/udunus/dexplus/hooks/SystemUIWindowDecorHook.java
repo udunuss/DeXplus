@@ -1,13 +1,17 @@
 package com.udunus.dexplus.hooks;
 
+import android.content.BroadcastReceiver;
 import android.content.ClipDescription;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.res.ColorStateList;
 import android.content.res.Resources;
 import android.database.ContentObserver;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.Point;
 import android.graphics.Rect;
 import android.graphics.drawable.BitmapDrawable;
@@ -25,13 +29,17 @@ import android.provider.Settings;
 import android.util.DisplayMetrics;
 import android.util.SparseArray;
 import android.util.TypedValue;
+import android.view.Display;
 import android.view.DragEvent;
 import android.view.Gravity;
+import android.view.InputDevice;
+import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
+import android.view.WindowInsets;
 import android.widget.Button;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -44,18 +52,16 @@ import com.udunus.dexplus.util.ModConfig;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
-import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
@@ -77,7 +83,8 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 public final class SystemUIWindowDecorHook {
     private static final String TAG = ModConfig.TAG;
     private static final String INSET_KEY = "externaldex_status_inset";
-    private static final String EFFECTS_KEY = "externaldex_effects";
+    private static final String EFFECTS_KEY = ModConfig.EFFECTS_KEY;
+    private static volatile boolean installed;
 
     private static final int IDX_MAXIMIZE_BUTTON = 0;
     private static final int IDX_TOGGLE_FREEFORM = 1;
@@ -110,26 +117,45 @@ public final class SystemUIWindowDecorHook {
     private static final String PIN_TAG = "internaldex.pin";
     private static final String BACK_TAG = "internaldex.back";
     private static final String SLIDER_TAG = "internaldex.opacity";
+    private static final String SLIDER_LABEL_TAG = "internaldex.opacity_label";
+    private static final String SLIDER_BAR_TAG = "internaldex.opacity_bar";
     private static final String TOOLS_TAG = "internaldex.tools";
+    private static final String CENTER_BTN_TAG = "internaldex.center_btn";
     private static final String KEEP_AWAKE_BTN_TAG = "internaldex.keep_awake_btn";
+    private static final String KEEP_AWAKE_DOT_TAG = "internaldex.keep_awake_dot";
     private static final float MIN_WINDOW_ALPHA = 0.2f;
+    private static final long KEEP_AWAKE_WAKELOCK_TIMEOUT_MS = 4L * 3600_000L;
 
-    private static final WeakHashMap<View, Boolean> HIDDEN_MAXIMIZE = new WeakHashMap<View, Boolean>();
-    private static final WeakHashMap<View, Boolean> HIDDEN_FULLSCREEN = new WeakHashMap<View, Boolean>();
-    private static final WeakHashMap<View, Boolean> HIDDEN_CHEVRON = new WeakHashMap<View, Boolean>();
-    private static final Set<Integer> PINNED_IDS = Collections.synchronizedSet(new HashSet<Integer>());
-    private static final Set<Integer> KEEP_AWAKE_IDS = Collections.synchronizedSet(new HashSet<Integer>());
+    private static final Map<View, Boolean> HIDDEN_MAXIMIZE =
+            Collections.synchronizedMap(new WeakHashMap<View, Boolean>());
+    private static final Map<View, Boolean> HIDDEN_FULLSCREEN =
+            Collections.synchronizedMap(new WeakHashMap<View, Boolean>());
+    private static final Map<View, Boolean> HIDDEN_CHEVRON =
+            Collections.synchronizedMap(new WeakHashMap<View, Boolean>());
+    private static final Set<Integer> PINNED_IDS = ConcurrentHashMap.newKeySet();
+    private static final Set<Integer> KEEP_AWAKE_IDS = ConcurrentHashMap.newKeySet();
     private static final Object WAKE_LOCK_GUARD = new Object();
     private static PowerManager.WakeLock keepAwakeWakeLock;
-    private static final Map<Integer, TaskChrome> TASK_CHROME = Collections.synchronizedMap(new HashMap<Integer, TaskChrome>());
-    private static final ConcurrentHashMap<Object, TaskChrome> SURFACE_TO_TASK = new ConcurrentHashMap<Object, TaskChrome>();
-    private static final Map<Integer, Float> WINDOW_ALPHA = Collections.synchronizedMap(new HashMap<Integer, Float>());
+    private static volatile boolean screenOffReceiverRegistered;
+    private static final ConcurrentHashMap<Integer, TaskChrome> TASK_CHROME =
+            new ConcurrentHashMap<Integer, TaskChrome>();
+    private static final ConcurrentHashMap<Object, TaskChrome> SURFACE_TO_TASK =
+            new ConcurrentHashMap<Object, TaskChrome>();
+    private static final ConcurrentHashMap<Integer, Float> WINDOW_ALPHA =
+            new ConcurrentHashMap<Integer, Float>();
+    private static final ConcurrentHashMap<Integer, Integer> PINNED_TASK_LAYERS =
+            new ConcurrentHashMap<Integer, Integer>();
 
-    private static final Set<Integer> ALPHA_MANUAL = Collections.synchronizedSet(new HashSet<Integer>());
-    private static final Set<Integer> CLEARED_ALWAYS_ON_TOP = Collections.synchronizedSet(new HashSet<Integer>());
-    private static final WeakHashMap<View, WeakReference<Object>> PIN_DECORS = new WeakHashMap<View, WeakReference<Object>>();
-    private static final WeakHashMap<View, WeakReference<Object>> BACK_DECORS = new WeakHashMap<View, WeakReference<Object>>();
-    private static final WeakHashMap<View, Boolean> MENU_SHRUNK = new WeakHashMap<View, Boolean>();
+    private static final Set<Integer> ALPHA_MANUAL = ConcurrentHashMap.newKeySet();
+    private static final Set<Integer> CLEARED_ALWAYS_ON_TOP = ConcurrentHashMap.newKeySet();
+    private static final Map<View, WeakReference<Object>> PIN_DECORS =
+            Collections.synchronizedMap(new WeakHashMap<View, WeakReference<Object>>());
+    private static final Map<View, WeakReference<Object>> BACK_DECORS =
+            Collections.synchronizedMap(new WeakHashMap<View, WeakReference<Object>>());
+    private static final Map<View, Boolean> MENU_SHRUNK =
+            Collections.synchronizedMap(new WeakHashMap<View, Boolean>());
+    private static final Map<View, OriginalAppInfoButton> ORIGINAL_APP_INFO =
+            Collections.synchronizedMap(new WeakHashMap<View, OriginalAppInfoButton>());
 
     private static final ThreadLocal<Boolean> PIN_STAMPING = new ThreadLocal<Boolean>();
     private static final ThreadLocal<Boolean> DROP_STATUS_INSET = new ThreadLocal<Boolean>();
@@ -141,7 +167,18 @@ public final class SystemUIWindowDecorHook {
             return Boolean.valueOf(skip);
         }
     };
-    private static volatile Object[] pinnedTaskSurfaces = new Object[0];
+    private static final class PinnedSnapshot {
+        final Object[] surfaces;
+        final int[] layers;
+        PinnedSnapshot(Object[] surfaces, int[] layers) {
+            this.surfaces = surfaces;
+            this.layers = layers;
+        }
+    }
+    private static volatile PinnedSnapshot pinnedSnapshot =
+            new PinnedSnapshot(new Object[0], new int[0]);
+    private static volatile boolean hasPinnedTasks;
+    private static volatile boolean hasWindowAlphas;
     private static final Integer[] PIN_LEVELS = new Integer[16];
     static {
         for (int i = 0; i < PIN_LEVELS.length; i++) {
@@ -165,74 +202,77 @@ public final class SystemUIWindowDecorHook {
             new ConcurrentHashMap<Class<?>, ConcurrentHashMap<String, Field>>();
     private static final ConcurrentHashMap<Class<?>, Method> SEM_HOVER_METHOD_CACHE =
             new ConcurrentHashMap<Class<?>, Method>();
+    private static final ConcurrentHashMap<Class<?>, Method> DECOR_MAXIMIZED_METHOD_CACHE =
+            new ConcurrentHashMap<Class<?>, Method>();
 
     private static volatile boolean pinOrderPosted;
-    private static volatile Object pinOrderCover;
-    private static int nextFrontRank;
-    private static Class<?> runningTaskInfoClass;
-    private static Class<?> transactionClass;
-    private static Constructor<?> transactionCtor;
-    private static Method applyMethod;
-    private static Method relativeLayerMethod;
-    private static Method layerMethod;
-    private static Method alphaMethod;
-    private static Method cornerRadiusMethod;
-    private static Method surfaceIsValidMethod;
-    private static Method desktopUtilsIsMaximizedMethod;
-    private static Method taskWindowingModeMethod;
-    private static Method wcBoundsMethod;
-    private static Method dcGetDisplayLayoutMethod;
-    private static Method layoutStableDesktopBoundsMethod;
-    private static Method layoutWidthMethod;
-    private static Method layoutHeightMethod;
-    private static Method decorIsMaximizedMethod;
-    private static Constructor<?> windowDecorInsetsCtor;
-    private static Bitmap infoIcon;
-    private static Bitmap pinIcon;
-    private static Bitmap unpinIcon;
-    private static Bitmap backIcon;
-    private static boolean loggedBack;
-    private static boolean loggedBackFocus;
+    private static final AtomicInteger NEXT_FRONT_RANK = new AtomicInteger();
+    private static volatile Class<?> runningTaskInfoClass;
+    private static volatile Class<?> transactionClass;
+    private static volatile Constructor<?> transactionCtor;
+    private static volatile Method applyMethod;
+    private static volatile Method relativeLayerMethod;
+    private static volatile Method layerMethod;
+    private static volatile Method alphaMethod;
+    private static volatile Method cornerRadiusMethod;
+    private static volatile Method surfaceIsValidMethod;
+    private static volatile Method desktopUtilsIsMaximizedMethod;
+    private static volatile Method taskWindowingModeMethod;
+    private static volatile Method wcBoundsMethod;
+    private static volatile Method dcGetDisplayLayoutMethod;
+    private static volatile Method layoutStableDesktopBoundsMethod;
+    private static volatile Method layoutStableInsetsVisibilityMethod;
+    private static volatile Method layoutWidthMethod;
+    private static volatile Method layoutHeightMethod;
+    private static volatile Constructor<?> windowDecorInsetsCtor;
+    private static volatile Bitmap infoIcon;
+    private static volatile Bitmap pinIcon;
+    private static volatile Bitmap unpinIcon;
+    private static volatile Bitmap backIcon;
+    private static volatile boolean loggedBack;
+    private static volatile boolean loggedBackFocus;
     private static volatile boolean collapseStatus;
-    private static boolean insetWatching;
-    private static Object statusBarController;
-    private static ClassLoader shellLoader;
-    private static Field forceHideStatusField;
-    private static boolean forcedStatusHide;
-    private static int statusBarsType;
-    private static int imeType;
-    private static Context systemUiContext;
+    private static volatile boolean effectsActive;
+    private static volatile boolean effectsWatching;
+    private static volatile boolean insetWatching;
+    private static final Object INSET_WATCH_GUARD = new Object();
+    private static volatile Object statusBarController;
+    private static volatile ClassLoader shellLoader;
+    private static volatile Field forceHideStatusField;
+    private static volatile boolean forcedStatusHide;
+    private static volatile Context systemUiContext;
 
     private static final Map<Integer, Rect> LAST_FREEFORM_BOUNDS = new ConcurrentHashMap<Integer, Rect>();
-    private static final Set<Integer> CLIENT_FULLSCREEN_TASKS =
-            Collections.synchronizedSet(new HashSet<Integer>());
+    private static final Set<Integer> CLIENT_FULLSCREEN_TASKS = ConcurrentHashMap.newKeySet();
 
-    private static boolean loggedDesktopInset;
-    private static boolean loggedDesktopFlag;
-    private static boolean loggedTypingInset;
-    private static boolean loggedTypingTop;
-    private static boolean loggedFreeRegion;
-    private static boolean loggedIndicator;
-    private static boolean loggedIndicatorMiss;
-    private static boolean loggedCaption;
-    private static boolean loggedDragRestore;
-    private static boolean loggedCaptionMiss;
-    private static boolean loggedImmersive;
-    private static boolean loggedPin;
-    private static boolean loggedPinMiss;
-    private static boolean loggedPinRaise;
-    private static boolean loggedFullscreenGuard;
-    private static boolean loggedSystemFullscreenKept;
-    private static boolean loggedMaximizeHide;
-    private static boolean loggedFullscreenHide;
-    private static boolean loggedMenu;
-    private static boolean loggedAppInfo;
-    private static boolean loggedAlpha;
-    private static boolean loggedStatusHold;
+    private static volatile boolean loggedDesktopInset;
+    private static volatile boolean loggedDesktopFlag;
+    private static volatile boolean loggedTypingInset;
+    private static volatile boolean loggedTypingTop;
+    private static volatile boolean loggedFreeRegion;
+    private static volatile boolean loggedIndicator;
+    private static volatile boolean loggedIndicatorMiss;
+    private static volatile boolean loggedCaption;
+    private static volatile boolean loggedDragRestore;
+    private static volatile boolean loggedCaptionMiss;
+    private static volatile boolean loggedImmersive;
+    private static volatile boolean loggedPin;
+    private static volatile boolean loggedPinMiss;
+    private static volatile boolean loggedPinRaise;
+    private static volatile boolean loggedFullscreenGuard;
+    private static volatile boolean loggedSystemFullscreenKept;
+    private static volatile boolean loggedMaximizeHide;
+    private static volatile boolean loggedFullscreenHide;
+    private static volatile boolean loggedMenu;
+    private static volatile boolean loggedAppInfo;
+    private static volatile boolean loggedStatusHold;
 
     private SystemUIWindowDecorHook() {}
 
     public static void install(XC_LoadPackage.LoadPackageParam lpparam) {
+        if (installed) {
+            return;
+        }
         // Skip secondary SystemUI processes like :edgelighting or dynamically loaded plugin APKs
         // that do not contain SystemUI's wm.shell classes, so shellLoader is never overwritten.
         if (lpparam.processName != null && lpparam.processName.contains(":")) {
@@ -243,6 +283,7 @@ public final class SystemUIWindowDecorHook {
         } catch (Throwable ignored) {
             return;
         }
+        installed = true;
         XposedBridge.log(TAG + ": Hooking SystemUI (com.android.systemui)");
         shellLoader = lpparam.classLoader;
         ModConfig.addChangeListener(new Runnable() {
@@ -260,7 +301,7 @@ public final class SystemUIWindowDecorHook {
                 if (Looper.myLooper() == Looper.getMainLooper()) {
                     refresh.run();
                 } else {
-                    new Handler(Looper.getMainLooper()).post(refresh);
+                    SysUiHelpers.MAIN_HANDLER.post(refresh);
                 }
             }
         });
@@ -270,11 +311,14 @@ public final class SystemUIWindowDecorHook {
                     protected void afterHookedMethod(MethodHookParam param) {
                         if (param.args.length > 0 && param.args[0] instanceof Context) {
                             Context appCtx = (Context) param.args[0];
+                            Context stable = appCtx.getApplicationContext();
                             if (systemUiContext == null) {
-                                systemUiContext = appCtx;
+                                systemUiContext = stable != null ? stable : appCtx;
                             }
-                            ModConfig.ensureInitialized(appCtx);
-                            ModConfig.registerRestartReceiver(appCtx, "systemui");
+                            ModConfig.ensureInitialized(systemUiContext);
+                            ModConfig.registerRestartReceiver(systemUiContext, "systemui");
+                            watchStatusInset(systemUiContext);
+                            registerScreenOffReceiver(systemUiContext);
                         }
                     }
                 });
@@ -290,14 +334,49 @@ public final class SystemUIWindowDecorHook {
         hookCornerRadius(lpparam.classLoader);
     }
 
-    /** Applies the corner-radius setting to the window and the thin outline around it. */
+    /** Applies the corner-radius setting to the window, transitions, and the thin outline around it. */
     private static void hookCornerRadius(ClassLoader loader) {
         try {
             Class<?> decor = Class.forName(
                     "com.android.wm.shell.windowdecor.DesktopModeWindowDecoration", false, loader);
             int hooked = 0;
             for (Method method : decor.getDeclaredMethods()) {
-                if (!"updateRelayoutParams".equals(method.getName())) {
+                String mName = method.getName();
+                if ("getFreeformCornerRadius".equals(mName)) {
+                    XposedBridge.hookMethod(method, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            if (!ModConfig.isModuleEnabled(systemUiContext)) {
+                                return;
+                            }
+                            Object res = param.getResult();
+                            if (!(res instanceof Integer)) {
+                                return;
+                            }
+                            int current = ((Integer) res).intValue();
+                            boolean argMaximized = param.args != null
+                                    && ((param.args.length > 2 && Boolean.TRUE.equals(param.args[2]))
+                                    || (param.args.length > 4 && Boolean.TRUE.equals(param.args[4])));
+                            if (argMaximized || isTaskMaximizedDecor(null, param.args)) {
+                                if (current != 0) {
+                                    param.setResult(Integer.valueOf(0));
+                                }
+                                return;
+                            }
+                            if (current < 0) {
+                                return;
+                            }
+                            Context ctx = contextFrom(param.args);
+                            int next = floatingRadiusPx(ctx, current);
+                            if (next != current) {
+                                param.setResult(Integer.valueOf(next));
+                            }
+                        }
+                    });
+                    hooked++;
+                    continue;
+                }
+                if (!"updateRelayoutParams".equals(mName)) {
                     continue;
                 }
                 XposedBridge.hookMethod(method, new XC_MethodHook() {
@@ -314,7 +393,10 @@ public final class SystemUIWindowDecorHook {
 
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
-                        recordFreeformBounds(param.thisObject, param.args);
+                        Object decorObj = param.thisObject != null
+                                ? param.thisObject
+                                : findDecorForTask(runningTaskFromArgs(param.args));
+                        recordFreeformBounds(decorObj, param.args);
                         if (param.args == null || param.args.length == 0 || param.args[0] == null) {
                             return;
                         }
@@ -325,33 +407,127 @@ public final class SystemUIWindowDecorHook {
                                 XposedHelpers.setBooleanField(params, "mIsInsetSource", false);
                             } catch (Throwable ignored) {}
                         }
+                        if (!ModConfig.isModuleEnabled(systemUiContext)) {
+                            return;
+                        }
                         int current;
                         try {
                             current = XposedHelpers.getIntField(params, "mCornerRadius");
                         } catch (Throwable error) {
                             return;
                         }
-                        boolean maximized = isTaskMaximizedDecor(param.thisObject, param.args);
+                        boolean maximized = isTaskMaximizedDecor(decorObj, param.args);
                         if (maximized) {
                             if (current != 0) {
                                 try {
                                     XposedHelpers.setIntField(params, "mCornerRadius", 0);
                                 } catch (Throwable ignored) {}
                             }
-                            applyOutlineRadius(param.thisObject, 0);
-                            return;
-                        }
-                        if (current < 0) {
+                            try {
+                                XposedHelpers.setIntField(params, "mCornerRadiusId", 0);
+                            } catch (Throwable ignored) {}
+                            applyOutlineRadius(decorObj, 0);
                             return;
                         }
                         Context ctx = contextFrom(param.args);
-                        int next = floatingRadiusPx(ctx, current);
+                        int customDp = ModConfig.getInt(ctx != null ? ctx : systemUiContext,
+                                ModConfig.KEY_WINDOW_CORNER_RADIUS, -1);
+                        if (current < 0 && customDp < 0) {
+                            return;
+                        }
+                        int basePx = current >= 0 ? current : resolveSystemCornerPx(ctx);
+                        int next = floatingRadiusPx(ctx, basePx);
+                        if (next < 0) {
+                            return;
+                        }
                         if (next != current) {
                             try {
                                 XposedHelpers.setIntField(params, "mCornerRadius", next);
                             } catch (Throwable ignored) {}
                         }
-                        applyOutlineRadius(param.thisObject, next);
+                        if (customDp >= 0) {
+                            try {
+                                XposedHelpers.setIntField(params, "mCornerRadiusId", 0);
+                            } catch (Throwable ignored) {}
+                        }
+                        applyOutlineRadius(decorObj, next);
+                    }
+                });
+                hooked++;
+            }
+            Class<?> winDecor = Class.forName(
+                    "com.android.wm.shell.windowdecor.WindowDecoration", false, loader);
+            for (Method method : winDecor.getDeclaredMethods()) {
+                if (!"updateTaskSurfaceOutline".equals(method.getName())
+                        || method.getParameterTypes().length < 4) {
+                    continue;
+                }
+                XposedBridge.hookMethod(method, new XC_MethodHook() {
+                    private int resolveTarget(Object decorObj, Object params, Object result) {
+                        if (!ModConfig.isModuleEnabled(systemUiContext)) {
+                            return -1;
+                        }
+                        boolean maximized = isTaskMaximizedDecor(decorObj);
+                        if (maximized) {
+                            return 0;
+                        }
+                        Context ctx = decorContext(decorObj);
+                        int customDp = ModConfig.getInt(ctx != null ? ctx : systemUiContext,
+                                ModConfig.KEY_WINDOW_CORNER_RADIUS, -1);
+                        if (customDp < 0) {
+                            return -1;
+                        }
+                        int cur = -1;
+                        if (result != null) {
+                            Object r = field(result, "mCornerRadius");
+                            if (r instanceof Integer) cur = ((Integer) r).intValue();
+                        }
+                        if (cur < 0 && params != null) {
+                            Object p = field(params, "mCornerRadius");
+                            if (p instanceof Integer) cur = ((Integer) p).intValue();
+                        }
+                        if (cur < 0) {
+                            cur = resolveSystemCornerPx(ctx);
+                        }
+                        return floatingRadiusPx(ctx, cur);
+                    }
+
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        if (param.args == null || param.args.length < 4) {
+                            return;
+                        }
+                        int target = resolveTarget(param.thisObject, param.args[0], param.args[3]);
+                        if (target < 0) {
+                            return;
+                        }
+                        try {
+                            if (param.args[0] != null) {
+                                XposedHelpers.setIntField(param.args[0], "mCornerRadius", target);
+                            }
+                        } catch (Throwable ignored) {}
+                        try {
+                            if (param.args[3] != null) {
+                                XposedHelpers.setIntField(param.args[3], "mCornerRadius", target);
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        if (param.args == null || param.args.length < 4) {
+                            return;
+                        }
+                        int target = resolveTarget(param.thisObject, param.args[0], param.args[3]);
+                        if (target < 0) {
+                            return;
+                        }
+                        Object taskSurface = field(param.thisObject, "mTaskSurface");
+                        applySurfaceCornerToTx(param.args[1], param.args[2], taskSurface, target);
+                        try {
+                            XposedHelpers.setIntField(param.thisObject, "mCornerRadius", target);
+                        } catch (Throwable ignored) {}
+                        applyOutlineRadius(param.thisObject, target);
                     }
                 });
                 hooked++;
@@ -365,18 +541,32 @@ public final class SystemUIWindowDecorHook {
                 XposedBridge.hookMethod(method, new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
-                        Object decor = field(param.thisObject, "mDecoration");
-                        if (param.args != null && param.args.length > 2
-                                && isTaskMaximizedDecor(decor, param.args)) {
+                        if (!ModConfig.isModuleEnabled(systemUiContext)
+                                || param.args == null || param.args.length <= 2) {
+                            return;
+                        }
+                        Object decorObj = field(param.thisObject, "mDecoration");
+                        if (isTaskMaximizedDecor(decorObj, param.args)) {
                             param.args[2] = Integer.valueOf(0);
+                            return;
+                        }
+                        Object contextObj = field(param.thisObject, "mContext");
+                        Context ctx = contextObj instanceof Context ? (Context) contextObj : contextFrom(param.args);
+                        int passed = param.args[2] instanceof Integer ? ((Integer) param.args[2]).intValue() : -1;
+                        int px = floatingRadiusPx(ctx, passed);
+                        if (px >= 0) {
+                            param.args[2] = Integer.valueOf(px);
                         }
                     }
 
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
-                        Object decor = field(param.thisObject, "mDecoration");
-                        if (isTaskMaximizedDecor(decor, param.args)) {
-                            applyOutlineRadius(decor, 0);
+                        if (!ModConfig.isModuleEnabled(systemUiContext)) {
+                            return;
+                        }
+                        Object decorObj = field(param.thisObject, "mDecoration");
+                        if (isTaskMaximizedDecor(decorObj, param.args)) {
+                            applyOutlineRadius(decorObj, 0);
                             return;
                         }
                         Object context = field(param.thisObject, "mContext");
@@ -387,12 +577,42 @@ public final class SystemUIWindowDecorHook {
                         Context ctx = context instanceof Context ? (Context) context : null;
                         int px = floatingRadiusPx(ctx, passed);
                         if (px >= 0) {
-                            applyOutlineRadius(decor, px);
+                            applyOutlineRadius(decorObj, px);
                         }
                     }
                 });
                 hooked++;
             }
+            try {
+                Class<?> animLoader = Class.forName(
+                        "com.android.wm.shell.transition.FreeformAnimationLoader", false, loader);
+                for (Method method : animLoader.getDeclaredMethods()) {
+                    if ("getCornerRadius".equals(method.getName())
+                            && method.getReturnType() == float.class) {
+                        XposedBridge.hookMethod(method, new XC_MethodHook() {
+                            @Override
+                            protected void afterHookedMethod(MethodHookParam param) {
+                                if (!ModConfig.isModuleEnabled(systemUiContext)) {
+                                    return;
+                                }
+                                Context ctx = contextFrom(param.args);
+                                int customDp = ModConfig.getInt(ctx != null ? ctx : systemUiContext,
+                                        ModConfig.KEY_WINDOW_CORNER_RADIUS, -1);
+                                if (customDp < 0) {
+                                    return;
+                                }
+                                Object res = param.getResult();
+                                int cur = res instanceof Float ? Math.round(((Float) res).floatValue()) : 0;
+                                int next = floatingRadiusPx(ctx, cur);
+                                if (next >= 0) {
+                                    param.setResult(Float.valueOf((float) next));
+                                }
+                            }
+                        });
+                        hooked++;
+                    }
+                }
+            } catch (Throwable ignored) {}
             XposedBridge.log(TAG + ": corner radius hooks " + hooked);
         } catch (Throwable error) {
             XposedBridge.log(TAG + ": could not hook corner radius: " + error);
@@ -420,6 +640,11 @@ public final class SystemUIWindowDecorHook {
                         }
                     }
                     if (anyResolved) {
+                        for (int i = 0; i < resolved.length; i++) {
+                            if (resolved[i] == 0) {
+                                resolved[i] = SYSUI_ID_FALLBACKS[i];
+                            }
+                        }
                         cachedSysUiIds = resolved;
                         ids = resolved;
                     }
@@ -493,7 +718,7 @@ public final class SystemUIWindowDecorHook {
         try {
             XposedHelpers.setIntField(view, "mRadius", radiusPx);
         } catch (Throwable ignored) {}
-        ((View) view).invalidate();
+        ((View) view).postInvalidate();
     }
 
     private static Context contextFrom(Object[] args) {
@@ -507,23 +732,75 @@ public final class SystemUIWindowDecorHook {
         return systemUiContext;
     }
 
-    private static void applyCornerRadiusToKnown() {
-        ArrayList<TaskChrome> windows = new ArrayList<TaskChrome>();
-        synchronized (TASK_CHROME) {
-            windows.addAll(TASK_CHROME.values());
+    private static Context decorContext(Object decor) {
+        if (decor != null) {
+            Object ctx = field(decor, "mDecorWindowContext");
+            if (ctx instanceof Context) {
+                return (Context) ctx;
+            }
+            ctx = field(decor, "mContext");
+            if (ctx instanceof Context) {
+                return (Context) ctx;
+            }
         }
-        int fallback = resolveSystemCornerPx(systemUiContext);
-        int px = floatingRadiusPx(systemUiContext, fallback);
-        if (px < 0) {
+        return systemUiContext;
+    }
+
+    private static Object findDecorForTask(Object task) {
+        if (task == null) {
+            return null;
+        }
+        int id = taskIdFromTask(task);
+        if (id <= 0) {
+            return null;
+        }
+        TaskChrome chrome = TASK_CHROME.get(Integer.valueOf(id));
+        return chrome != null ? chrome.host : null;
+    }
+
+    private static void applySurfaceCornerToTx(Object startT, Object finishT, Object surface, int radiusPx) {
+        if (surface == null || !surfaceValid(surface)) {
             return;
         }
+        Float val = Float.valueOf((float) radiusPx);
+        if (startT != null && ensureCornerRadius(startT)) {
+            try {
+                cornerRadiusMethod.invoke(startT, surface, val);
+            } catch (Throwable ignored) {}
+        }
+        if (finishT != null && finishT != startT && ensureCornerRadius(finishT)) {
+            try {
+                cornerRadiusMethod.invoke(finishT, surface, val);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void applyCornerRadiusToKnown() {
+        ArrayList<TaskChrome> windows = new ArrayList<TaskChrome>(TASK_CHROME.values());
         for (int i = 0; i < windows.size(); i++) {
             TaskChrome chrome = windows.get(i);
             if (chrome == null || !surfaceValid(chrome.task)) {
                 continue;
             }
+            Context ctx = decorContext(chrome.host);
+            int fallback = resolveSystemCornerPx(ctx);
+            int px = floatingRadiusPx(ctx, fallback);
+            if (px < 0) {
+                continue;
+            }
             int target = isTaskMaximizedDecor(chrome.host) ? 0 : px;
             setSurfaceCorner(chrome.task, target);
+            if (chrome.host != null) {
+                try {
+                    XposedHelpers.setIntField(chrome.host, "mCornerRadius", target);
+                } catch (Throwable ignored) {}
+                Object rp = field(chrome.host, "mRelayoutParams");
+                if (rp != null) {
+                    try {
+                        XposedHelpers.setIntField(rp, "mCornerRadius", target);
+                    } catch (Throwable ignored) {}
+                }
+            }
             applyOutlineRadius(chrome.host, target);
         }
     }
@@ -594,9 +871,17 @@ public final class SystemUIWindowDecorHook {
             return false;
         }
         Object argTask = runningTaskFromArgs(args);
+        if (decor == null && argTask != null) {
+            decor = findDecorForTask(argTask);
+        }
         Object task = argTask != null ? argTask : field(decor, "mTaskInfo");
+        boolean checkedLayoutBounds = false;
         if (task != null) {
             if (cachedWindowingMode(task) == 1) {
+                return true;
+            }
+            int tid = taskIdFromTask(task);
+            if (tid > 0 && CLIENT_FULLSCREEN_TASKS.contains(Integer.valueOf(tid))) {
                 return true;
             }
             if (decor != null) {
@@ -631,11 +916,35 @@ public final class SystemUIWindowDecorHook {
                                     if (Boolean.TRUE.equals(utilsMethod.invoke(null, task, layout))) {
                                         return true;
                                     }
+                                    checkedLayoutBounds = true;
                                 } catch (Throwable ignored) {}
                             }
                             Rect bounds = taskBounds(task);
                             if (bounds != null && !bounds.isEmpty()) {
                                 Rect stable = new Rect();
+                                Method stableVisMethod = layoutStableInsetsVisibilityMethod;
+                                if (stableVisMethod == null) {
+                                    try {
+                                        stableVisMethod = layout.getClass().getMethod("getStableBoundsByInsetsVisibility", Rect.class);
+                                        layoutStableInsetsVisibilityMethod = stableVisMethod;
+                                    } catch (Throwable ignored) {
+                                        layoutStableInsetsVisibilityMethod = MISSING_METHOD;
+                                        stableVisMethod = MISSING_METHOD;
+                                    }
+                                }
+                                if (stableVisMethod != MISSING_METHOD) {
+                                    try {
+                                        stableVisMethod.invoke(layout, stable);
+                                        if (!stable.isEmpty()) {
+                                            checkedLayoutBounds = true;
+                                            if (bounds.width() >= stable.width() - 2
+                                                    && bounds.height() >= stable.height() - 2) {
+                                                return true;
+                                            }
+                                        }
+                                    } catch (Throwable ignored) {}
+                                }
+                                stable.setEmpty();
                                 Method stableMethod = layoutStableDesktopBoundsMethod;
                                 if (stableMethod == null) {
                                     try {
@@ -649,9 +958,12 @@ public final class SystemUIWindowDecorHook {
                                 if (stableMethod != MISSING_METHOD) {
                                     try {
                                         stableMethod.invoke(layout, stable);
-                                        if (!stable.isEmpty() && bounds.width() >= stable.width()
-                                                && bounds.height() >= stable.height()) {
-                                            return true;
+                                        if (!stable.isEmpty()) {
+                                            checkedLayoutBounds = true;
+                                            if (bounds.width() >= stable.width() - 2
+                                                    && bounds.height() >= stable.height() - 2) {
+                                                return true;
+                                            }
                                         }
                                     } catch (Throwable ignored) {}
                                 }
@@ -666,8 +978,12 @@ public final class SystemUIWindowDecorHook {
                                     }
                                     int dw = ((Integer) wMethod.invoke(layout)).intValue();
                                     int dh = ((Integer) hMethod.invoke(layout)).intValue();
-                                    if (dw > 0 && dh > 0 && bounds.width() >= dw && bounds.height() >= dh) {
-                                        return true;
+                                    if (dw > 0 && dh > 0) {
+                                        checkedLayoutBounds = true;
+                                        if (bounds.width() >= dw - 2
+                                                && bounds.height() >= dh - 2) {
+                                            return true;
+                                        }
                                     }
                                 } catch (Throwable ignored) {}
                             }
@@ -676,27 +992,32 @@ public final class SystemUIWindowDecorHook {
                 } catch (Throwable ignored) {}
             }
         }
-        if (argTask == null && decor != null) {
+        if (decor != null && (!checkedLayoutBounds || argTask == null)) {
+            if (Boolean.TRUE.equals(field(decor, "mLastInFullImmersiveState"))) {
+                return true;
+            }
             if (Boolean.TRUE.equals(field(decor, "mIsTaskMaximized"))) {
                 return true;
             }
-            Method decorMaxMethod = decorIsMaximizedMethod;
-            if (decorMaxMethod == null) {
-                try {
-                    decorMaxMethod = decor.getClass().getMethod("isTaskMaximized");
-                    decorMaxMethod.setAccessible(true);
-                    decorIsMaximizedMethod = decorMaxMethod;
-                } catch (Throwable ignored) {
-                    decorIsMaximizedMethod = MISSING_METHOD;
-                    decorMaxMethod = MISSING_METHOD;
-                }
-            }
-            if (decorMaxMethod != MISSING_METHOD) {
-                try {
-                    if (Boolean.TRUE.equals(decorMaxMethod.invoke(decor))) {
-                        return true;
+            if (argTask == null) {
+                Class<?> decorCls = decor.getClass();
+                Method decorMaxMethod = DECOR_MAXIMIZED_METHOD_CACHE.get(decorCls);
+                if (decorMaxMethod == null) {
+                    try {
+                        decorMaxMethod = decorCls.getMethod("isTaskMaximized");
+                        decorMaxMethod.setAccessible(true);
+                    } catch (Throwable ignored) {
+                        decorMaxMethod = MISSING_METHOD;
                     }
-                } catch (Throwable ignored) {}
+                    DECOR_MAXIMIZED_METHOD_CACHE.put(decorCls, decorMaxMethod);
+                }
+                if (decorMaxMethod != MISSING_METHOD) {
+                    try {
+                        if (Boolean.TRUE.equals(decorMaxMethod.invoke(decor))) {
+                            return true;
+                        }
+                    } catch (Throwable ignored) {}
+                }
             }
         }
         return false;
@@ -732,10 +1053,7 @@ public final class SystemUIWindowDecorHook {
     }
 
     private static void refreshKnownCaptions() {
-        ArrayList<TaskChrome> windows = new ArrayList<TaskChrome>();
-        synchronized (TASK_CHROME) {
-            windows.addAll(TASK_CHROME.values());
-        }
+        ArrayList<TaskChrome> windows = new ArrayList<TaskChrome>(TASK_CHROME.values());
         for (int i = 0; i < windows.size(); i++) {
             TaskChrome chrome = windows.get(i);
             if (chrome == null || chrome.host == null) {
@@ -762,8 +1080,9 @@ public final class SystemUIWindowDecorHook {
     }
 
     private static void setSurfaceCorner(Object surface, int radiusPx) {
+        Object txn = null;
         try {
-            Object txn = newTransaction(surface);
+            txn = newTransaction(surface);
             if (txn == null || !ensureCornerRadius(txn) || !ensureApply(txn)) {
                 return;
             }
@@ -772,10 +1091,12 @@ public final class SystemUIWindowDecorHook {
             try {
                 applyMethod.invoke(txn);
             } finally {
-                PIN_STAMPING.set(Boolean.FALSE);
+                PIN_STAMPING.remove();
             }
         } catch (Throwable ignored) {
-            PIN_STAMPING.set(Boolean.FALSE);
+            PIN_STAMPING.remove();
+        } finally {
+            SysUiHelpers.closeTransaction(txn);
         }
     }
 
@@ -992,9 +1313,10 @@ public final class SystemUIWindowDecorHook {
                         return;
                     }
                     CLIENT_FULLSCREEN_TASKS.add(Integer.valueOf(taskId));
-                    Class<?> wctClass = Class.forName("android.window.WindowContainerTransaction",
-                            false, param.thisObject.getClass().getClassLoader());
-                    Object wct = wctClass.getDeclaredConstructor().newInstance();
+                    Object wct = SysUiHelpers.newWct(param.thisObject.getClass().getClassLoader());
+                    if (wct == null) {
+                        return;
+                    }
                     Object token = field(task, "token");
                     Rect full = displayBoundsFromController(param.thisObject, task);
                     if (token != null) {
@@ -1016,9 +1338,10 @@ public final class SystemUIWindowDecorHook {
                 if (mode == 5 && CLIENT_FULLSCREEN_TASKS.remove(Integer.valueOf(taskId))) {
                     Object token = field(task, "token");
                     if (token != null) {
-                        Class<?> wctClass = Class.forName("android.window.WindowContainerTransaction",
-                                false, param.thisObject.getClass().getClassLoader());
-                        Object wct = wctClass.getDeclaredConstructor().newInstance();
+                        Object wct = SysUiHelpers.newWct(param.thisObject.getClass().getClassLoader());
+                        if (wct == null) {
+                            return;
+                        }
                         Rect saved = LAST_FREEFORM_BOUNDS.get(Integer.valueOf(taskId));
                         if (saved != null && !saved.isEmpty()) {
                             Rect current = taskBounds(task);
@@ -1210,10 +1533,25 @@ public final class SystemUIWindowDecorHook {
         }
     };
 
+    private static boolean isBuiltInDisplayLayout(Object displayLayout) {
+        if (displayLayout == null) {
+            return true;
+        }
+        Object idObj = field(displayLayout, "mDisplayId");
+        if (idObj == null) {
+            idObj = field(displayLayout, "displayId");
+        }
+        if (idObj instanceof Integer) {
+            return ((Integer) idObj).intValue() == Display.DEFAULT_DISPLAY;
+        }
+        return true;
+    }
+
     private static final XC_MethodHook CLEAR_DESKTOP_TOP = new XC_MethodHook() {
         @Override
         protected void afterHookedMethod(MethodHookParam param) {
-            if (!collapseStatus || param.args == null || param.args.length == 0) {
+            if (!collapseStatus || param.args == null || param.args.length == 0
+                    || !isBuiltInDisplayLayout(param.thisObject)) {
                 return;
             }
             clearRectTop(param.args[0], false);
@@ -1223,7 +1561,8 @@ public final class SystemUIWindowDecorHook {
     private static final XC_MethodHook CLEAR_DESKTOP_TYPED_TOP = new XC_MethodHook() {
         @Override
         protected void afterHookedMethod(MethodHookParam param) {
-            if (!collapseStatus || param.args == null || param.args.length < 2) {
+            if (!collapseStatus || param.args == null || param.args.length < 2
+                    || !isBuiltInDisplayLayout(param.thisObject)) {
                 return;
             }
             if (!(param.args[1] instanceof Enum)
@@ -1252,7 +1591,10 @@ public final class SystemUIWindowDecorHook {
     private static final XC_MethodHook CLEAR_TYPING_TOP = new XC_MethodHook() {
         @Override
         protected void afterHookedMethod(MethodHookParam param) {
-            if (!collapseStatus || param.args == null || param.args.length == 0) {
+            if (!collapseStatus
+                    || !Boolean.TRUE.equals(DROP_STATUS_INSET.get())
+                    || param.args == null || param.args.length == 0
+                    || !isBuiltInDisplayLayout(param.thisObject)) {
                 return;
             }
             clearRectTop(param.args[0], true);
@@ -1299,18 +1641,17 @@ public final class SystemUIWindowDecorHook {
             if (!Boolean.TRUE.equals(DROP_STATUS_INSET.get()) || param.args == null) {
                 return;
             }
-            if (!ensureInsetTypes()) {
-                return;
-            }
+            int statusMask = WindowInsets.Type.statusBars();
+            int imeMask = WindowInsets.Type.ime();
             for (int i = 0; i < param.args.length; i++) {
                 if (!(param.args[i] instanceof Integer)) {
                     continue;
                 }
                 int mask = ((Integer) param.args[i]).intValue();
-                if (mask == statusBarsType || (mask & imeType) == 0 || (mask & statusBarsType) == 0) {
+                if (mask == statusMask || (mask & imeMask) == 0 || (mask & statusMask) == 0) {
                     continue;
                 }
-                param.args[i] = Integer.valueOf(mask & ~statusBarsType);
+                param.args[i] = Integer.valueOf(mask & ~statusMask);
                 if (!loggedTypingInset) {
                     loggedTypingInset = true;
                     XposedBridge.log(TAG + ": typing status inset dropped");
@@ -1320,6 +1661,9 @@ public final class SystemUIWindowDecorHook {
     };
 
     private static void syncDesktopStatusHide() {
+        if (Boolean.TRUE.equals(CLEARED_STATUS_HIDE.get())) {
+            return;
+        }
         ClassLoader loader = shellLoader;
         if (loader == null && forceHideStatusField == null) {
             return;
@@ -1356,41 +1700,18 @@ public final class SystemUIWindowDecorHook {
     }
 
     private static void clearRectTop(Object rect, boolean typing) {
-        if (rect == null) {
+        int value = SysUiHelpers.clearRectTop(rect);
+        if (value <= 0) {
             return;
         }
-        try {
-            Field top = rect.getClass().getField("top");
-            int value = top.getInt(rect);
-            if (value <= 0) {
-                return;
+        if (typing) {
+            if (!loggedTypingTop) {
+                loggedTypingTop = true;
+                XposedBridge.log(TAG + ": typing status inset dropped " + value + "px");
             }
-            top.setInt(rect, 0);
-            if (typing) {
-                if (!loggedTypingTop) {
-                    loggedTypingTop = true;
-                    XposedBridge.log(TAG + ": typing status inset dropped " + value + "px");
-                }
-            } else if (!loggedDesktopInset) {
-                loggedDesktopInset = true;
-                XposedBridge.log(TAG + ": desktop status inset dropped " + value + "px");
-            }
-        } catch (Throwable ignored) {}
-    }
-
-    private static boolean ensureInsetTypes() {
-        if (statusBarsType != 0 && imeType != 0) {
-            return true;
-        }
-        try {
-            Class<?> type = Class.forName("android.view.WindowInsets$Type");
-            statusBarsType = ((Integer) type.getMethod("statusBars").invoke(null)).intValue();
-            imeType = ((Integer) type.getMethod("ime").invoke(null)).intValue();
-            return statusBarsType != 0 && imeType != 0;
-        } catch (Throwable error) {
-            statusBarsType = 1;
-            imeType = 8;
-            return true;
+        } else if (!loggedDesktopInset) {
+            loggedDesktopInset = true;
+            XposedBridge.log(TAG + ": desktop status inset dropped " + value + "px");
         }
     }
 
@@ -1565,8 +1886,11 @@ public final class SystemUIWindowDecorHook {
             MotionEvent event = motionEvent(param.args);
             View view = param.args != null && param.args.length > 0 && param.args[0] instanceof View
                     ? (View) param.args[0] : null;
-            if (event == null || view == null || !modificationsOn(view) || captionControl(view)
-                    || touchOnCaptionButton(view, event) || blockDragForImmersive(param.thisObject)) {
+            if (event == null || view == null
+                    || !modificationsOnForDisplay(view, SysUiHelpers.getViewDisplayId(view))
+                    || captionControl(view)
+                    || touchOnCaptionButton(view, event)
+                    || blockDragForImmersive(param.thisObject)) {
                 return;
             }
             if (clearStatusHideForDrag()) {
@@ -1597,17 +1921,20 @@ public final class SystemUIWindowDecorHook {
         @Override
         protected void afterHookedMethod(MethodHookParam param) {
             if (Boolean.TRUE.equals(CLEARED_STATUS_HIDE.get())) {
-                CLEARED_STATUS_HIDE.set(null);
+                CLEARED_STATUS_HIDE.remove();
                 restoreStatusHide();
             }
             MotionEvent event = motionEvent(param.args);
-            View view = param.args != null && param.args.length > 0 && param.args[0] instanceof View
-                    ? (View) param.args[0] : null;
-            if (event == null || view == null || !modificationsOn(view) || captionControl(view)
-                    || touchOnCaptionButton(view, event) || blockDragForImmersive(param.thisObject)) {
+            if (event == null || event.getActionMasked() != MotionEvent.ACTION_DOWN) {
                 return;
             }
-            if (event.getActionMasked() != MotionEvent.ACTION_DOWN) {
+            View view = param.args != null && param.args.length > 0 && param.args[0] instanceof View
+                    ? (View) param.args[0] : null;
+            if (view == null
+                    || !modificationsOnForDisplay(view, SysUiHelpers.getViewDisplayId(view))
+                    || captionControl(view)
+                    || touchOnCaptionButton(view, event)
+                    || blockDragForImmersive(param.thisObject)) {
                 return;
             }
             try {
@@ -1639,12 +1966,17 @@ public final class SystemUIWindowDecorHook {
     private static final ThreadLocal<Object[]> TOGGLE_RESIZE_CTX = new ThreadLocal<Object[]>();
     private static final ConcurrentHashMap<Integer, Long> PENDING_IMMERSIVE_ENTER_UNTIL =
             new ConcurrentHashMap<Integer, Long>();
+    private static final ConcurrentHashMap<Integer, Long> IMMERSIVE_GUARD_UNTIL =
+            new ConcurrentHashMap<Integer, Long>();
     private static final ConcurrentHashMap<Integer, WeakReference<Object>> DECOR_BY_TASK_ID =
             new ConcurrentHashMap<Integer, WeakReference<Object>>();
 
     private static final XC_MethodHook MARK_IMMERSIVE_ENTER = new XC_MethodHook() {
         @Override
         protected void beforeHookedMethod(MethodHookParam param) {
+            if (!ModConfig.isModuleEnabled(systemUiContext)) {
+                return;
+            }
             Object task = (param.args != null && param.args.length > 0) ? param.args[0] : null;
             int taskId = taskIdFromTask(task);
             markPendingImmersiveEnter(taskId);
@@ -1656,9 +1988,9 @@ public final class SystemUIWindowDecorHook {
 
         @Override
         protected void afterHookedMethod(MethodHookParam param) {
-            ENTERING_IMMERSIVE.set(null);
-            ENTERING_TASK_ID.set(null);
-            IMMERSIVE_BOUNDS.set(null);
+            ENTERING_IMMERSIVE.remove();
+            ENTERING_TASK_ID.remove();
+            IMMERSIVE_BOUNDS.remove();
         }
     };
 
@@ -1804,6 +2136,9 @@ public final class SystemUIWindowDecorHook {
                     XposedBridge.hookMethod(method, new XC_MethodHook() {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) {
+                            if (!ModConfig.isModuleEnabled(systemUiContext)) {
+                                return;
+                            }
                             Object task = (param.args != null && param.args.length > 0) ? param.args[0] : null;
                             TOGGLE_RESIZE_CTX.set(new Object[]{param.thisObject, task});
                         }
@@ -2176,7 +2511,7 @@ public final class SystemUIWindowDecorHook {
             View view = captionView(param.args);
             if (view == null
                     || view.getId() != sysUiId(view.getContext(), IDX_MAXIMIZE_BUTTON)
-                    || !modificationsOn(view)) {
+                    || !modificationsOnForDisplay(view, SysUiHelpers.getViewDisplayId(view))) {
                 return;
             }
             try {
@@ -2196,7 +2531,7 @@ public final class SystemUIWindowDecorHook {
         @Override
         protected void beforeHookedMethod(MethodHookParam param) {
             View view = captionView(param.args);
-            if (view == null || !modificationsOn(view)) {
+            if (view == null || !modificationsOnForDisplay(view, SysUiHelpers.getViewDisplayId(view))) {
                 return;
             }
             Context ctx = view.getContext();
@@ -2215,7 +2550,7 @@ public final class SystemUIWindowDecorHook {
                 param.setResult(Boolean.TRUE);
                 if (!loggedImmersive) {
                     loggedImmersive = true;
-                    XposedBridge.log(TAG + ": long press fullscreens inside DeX");
+                    XposedBridge.log(TAG + ": long press toggles fullscreen inside DeX");
                 }
             } catch (Throwable ignored) {}
         }
@@ -2294,7 +2629,16 @@ public final class SystemUIWindowDecorHook {
             return false;
         }
         immersive.setAccessible(true);
-        immersiveGuardUntil = SystemClock.elapsedRealtime() + 1600L;
+        int tid = ((Integer) taskId).intValue();
+        boolean alreadyImmersive = isTaskInFullImmersiveState(decor, (Integer) taskId);
+        if (alreadyImmersive) {
+            clearPendingImmersiveEnter(tid);
+            IMMERSIVE_GUARD_UNTIL.remove((Integer) taskId);
+            immersive.invoke(actions, task);
+            return true;
+        }
+        IMMERSIVE_GUARD_UNTIL.put((Integer) taskId,
+                Long.valueOf(SystemClock.elapsedRealtime() + 1600L));
         markPendingImmersiveEnter(taskIdFromTask(task));
         ENTERING_DECOR.set(decor);
         IMMERSIVE_WCT_BUILT.remove();
@@ -2312,33 +2656,51 @@ public final class SystemUIWindowDecorHook {
         return true;
     }
 
-    private static volatile long immersiveGuardUntil;
-
-    /** Drag-to-restore must not pull an immersive window back down to the maximized size. */
-    private static boolean blockDragForImmersive(Object listener) {
-        if (SystemClock.elapsedRealtime() < immersiveGuardUntil) {
-            return true;
+    private static boolean isTaskInFullImmersiveState(Object decor, Integer taskId) {
+        if (decor == null || taskId == null) {
+            return false;
         }
         try {
-            Object finder = field(listener, "mWindowDecorationFinder");
-            Object taskId = field(listener, "mTaskId");
-            if (finder == null || !(taskId instanceof Integer)) {
-                return false;
-            }
-            Object decor = finder.getClass().getMethod("apply", Object.class).invoke(finder, taskId);
-            if (decor == null) {
-                return false;
-            }
-            Object repos = field(decor, "desktopUserRepositories");
+            Object host = unwrapWindowDecor(decor);
+            Object repos = field(host, "desktopUserRepositories");
             if (repos == null) {
-                repos = field(decor, "mDesktopUserRepositories");
+                repos = field(host, "mDesktopUserRepositories");
             }
             if (repos == null) {
                 return false;
             }
             Object repo = XposedHelpers.callMethod(repos, "getCurrent");
+            if (repo == null) {
+                return false;
+            }
             Object immersive = XposedHelpers.callMethod(repo, "isTaskInFullImmersiveState", taskId);
             return Boolean.TRUE.equals(immersive);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** Drag-to-restore must not pull an immersive window back down to the maximized size. */
+    private static boolean blockDragForImmersive(Object listener) {
+        try {
+            Object taskIdObj = field(listener, "mTaskId");
+            if (!(taskIdObj instanceof Integer)) {
+                return false;
+            }
+            Integer taskId = (Integer) taskIdObj;
+            Long guardUntil = IMMERSIVE_GUARD_UNTIL.get(taskId);
+            if (guardUntil != null) {
+                if (SystemClock.elapsedRealtime() < guardUntil.longValue()) {
+                    return true;
+                }
+                IMMERSIVE_GUARD_UNTIL.remove(taskId, guardUntil);
+            }
+            Object finder = field(listener, "mWindowDecorationFinder");
+            if (finder == null) {
+                return false;
+            }
+            Object decor = finder.getClass().getMethod("apply", Object.class).invoke(finder, taskId);
+            return isTaskInFullImmersiveState(decor, taskId);
         } catch (Throwable ignored) {
             return false;
         }
@@ -2389,9 +2751,10 @@ public final class SystemUIWindowDecorHook {
             Object token = field(task, "token");
             Object organizer = field(target, "mTaskOrganizer");
             if (full != null && token != null && organizer != null) {
-                Class<?> wctClass = Class.forName(
-                        "android.window.WindowContainerTransaction", false, decor.getClass().getClassLoader());
-                Object wct = wctClass.getDeclaredConstructor().newInstance();
+                Object wct = SysUiHelpers.newWct(decor.getClass().getClassLoader());
+                if (wct == null) {
+                    return;
+                }
                 XposedHelpers.callMethod(wct, "setBounds", token, full);
                 try {
                     XposedHelpers.callMethod(wct, "setForceImmersiveChange", token);
@@ -2563,16 +2926,17 @@ public final class SystemUIWindowDecorHook {
                 return;
             }
             try {
-                noteFront(param.args[0]);
-                if (!WINDOW_ALPHA.isEmpty()) {
+                boolean pinnedFocused = noteFront(param.args[0]);
+                if (hasWindowAlphas) {
                     restampWindowAlphas();
                 }
-                if (PINNED_IDS.isEmpty()) {
+                if (!hasPinnedTasks) {
                     return;
                 }
-                Integer id = taskId(param.args[0]);
-                Object cover = id != null && PINNED_IDS.contains(id) ? null : surfaceFor(id);
-                raisePinned(cover);
+                if (pinnedFocused) {
+                    refreshPinnedSurfaces();
+                }
+                raisePinned();
             } catch (Throwable ignored) {}
         }
     };
@@ -2600,34 +2964,72 @@ public final class SystemUIWindowDecorHook {
     private static final XC_MethodHook DROP_KEEP_AWAKE_ON_CLOSE = new XC_MethodHook() {
         @Override
         protected void beforeHookedMethod(MethodHookParam param) {
-            if (KEEP_AWAKE_IDS.isEmpty() || param.thisObject == null) {
+            if (param.thisObject == null) {
                 return;
             }
             Integer id = taskId(field(param.thisObject, "mTaskInfo"));
-            if (id != null && KEEP_AWAKE_IDS.remove(id)) {
+            if (id == null) {
+                return;
+            }
+            TaskChrome existing = TASK_CHROME.get(id);
+            if (existing != null && existing.host == param.thisObject) {
+                cleanupTaskState(id, existing);
+            } else if (KEEP_AWAKE_IDS.remove(id)) {
                 syncKeepAwakeWakeLock(systemUiContext);
             }
         }
     };
 
+    private static void cleanupTaskState(Integer id, TaskChrome removedHint) {
+        if (id == null) {
+            return;
+        }
+        boolean wasPinned = PINNED_IDS.remove(id);
+        boolean wasKeepAwake = KEEP_AWAKE_IDS.remove(id);
+        TaskChrome removed = removedHint != null
+                ? (TASK_CHROME.remove(id, removedHint) ? removedHint : null)
+                : TASK_CHROME.remove(id);
+        if (removed != null && removed.task != null) {
+            SURFACE_TO_TASK.remove(removed.task, removed);
+        }
+        WINDOW_ALPHA.remove(id);
+        hasWindowAlphas = !WINDOW_ALPHA.isEmpty();
+        ALPHA_MANUAL.remove(id);
+        LAST_FREEFORM_BOUNDS.remove(id);
+        DECOR_BY_TASK_ID.remove(id);
+        CLEARED_ALWAYS_ON_TOP.remove(id);
+        CLIENT_FULLSCREEN_TASKS.remove(id);
+        IMMERSIVE_GUARD_UNTIL.remove(id);
+        PENDING_IMMERSIVE_ENTER_UNTIL.remove(id);
+        if (wasPinned) {
+            refreshPinnedSurfaces();
+        }
+        if (wasKeepAwake) {
+            syncKeepAwakeWakeLock(systemUiContext);
+        }
+        if (hasPinnedTasks) {
+            applyPinOrder();
+        }
+    }
+
     private static final XC_MethodHook RAISE_PINS_AFTER_TRANSITION = new XC_MethodHook() {
         @Override
         protected void afterHookedMethod(MethodHookParam param) {
-            if (!WINDOW_ALPHA.isEmpty()) {
+            if (hasWindowAlphas) {
                 restampWindowAlphas();
             }
-            if (PINNED_IDS.isEmpty()) {
+            if (!hasPinnedTasks) {
                 return;
             }
-            raisePinned(pinOrderCover);
+            raisePinned();
         }
     };
 
     private static final XC_MethodHook GUARD_TASK_ALPHA = new XC_MethodHook() {
         @Override
         protected void beforeHookedMethod(MethodHookParam param) {
-            if (Boolean.TRUE.equals(PIN_STAMPING.get())
-                    || WINDOW_ALPHA.isEmpty()
+            if (!hasWindowAlphas
+                    || Boolean.TRUE.equals(PIN_STAMPING.get())
                     || param.args == null || param.args.length < 2
                     || param.args[0] == null) {
                 return;
@@ -2646,8 +3048,8 @@ public final class SystemUIWindowDecorHook {
     private static final XC_MethodHook GUARD_PIN_LAYER = new XC_MethodHook() {
         @Override
         protected void beforeHookedMethod(MethodHookParam param) {
-            if (Boolean.TRUE.equals(PIN_STAMPING.get())
-                    || PINNED_IDS.isEmpty()
+            if (!hasPinnedTasks
+                    || Boolean.TRUE.equals(PIN_STAMPING.get())
                     || param.args == null || param.args.length < 2
                     || param.args[0] == null) {
                 return;
@@ -2657,8 +3059,11 @@ public final class SystemUIWindowDecorHook {
                 return;
             }
             Integer id = Integer.valueOf(chrome.id);
-            if (PINNED_IDS.contains(id)) {
-                param.args[1] = Integer.valueOf(1000000);
+            Integer pinnedLayer = PINNED_TASK_LAYERS.get(id);
+            if (pinnedLayer != null) {
+                param.args[1] = pinnedLayer;
+            } else if (PINNED_IDS.contains(id)) {
+                param.args[1] = PIN_LEVELS[0];
             } else if (param.args[1] instanceof Integer && ((Integer) param.args[1]).intValue() >= 1000000) {
                 // Keep dragged/elevated unpinned tasks strictly below pinned windows (1000000+)
                 // while still staying above all other unpinned tasks.
@@ -2670,8 +3075,11 @@ public final class SystemUIWindowDecorHook {
     private static final XC_MethodHook STAMP_PIN_ON_APPLY = new XC_MethodHook() {
         @Override
         protected void beforeHookedMethod(MethodHookParam param) {
-            Object[] pins = pinnedTaskSurfaces;
-            if (pins.length == 0
+            if (!hasPinnedTasks) {
+                return;
+            }
+            PinnedSnapshot snap = pinnedSnapshot;
+            if (snap.surfaces.length == 0
                     || Boolean.TRUE.equals(PIN_STAMPING.get())
                     || Boolean.TRUE.equals(SKIP_PIN_STAMP_THREAD.get())) {
                 return;
@@ -2681,10 +3089,17 @@ public final class SystemUIWindowDecorHook {
             }
             PIN_STAMPING.set(Boolean.TRUE);
             try {
-                for (int i = 0; i < pins.length; i++) {
-                    Integer lvl = i < PIN_LEVELS.length ? PIN_LEVELS[i] : Integer.valueOf(1000000 + i);
+                for (int i = 0; i < snap.surfaces.length; i++) {
+                    Object surf = snap.surfaces[i];
+                    if (!surfaceValid(surf)) {
+                        continue;
+                    }
+                    int lvlVal = snap.layers[i];
+                    int offset = lvlVal - 1000000;
+                    Integer lvl = (offset >= 0 && offset < PIN_LEVELS.length)
+                            ? PIN_LEVELS[offset] : Integer.valueOf(lvlVal);
                     try {
-                        layerMethod.invoke(param.thisObject, pins[i], lvl);
+                        layerMethod.invoke(param.thisObject, surf, lvl);
                     } catch (Throwable ignored) {}
                 }
                 if (!loggedPinRaise) {
@@ -2692,7 +3107,7 @@ public final class SystemUIWindowDecorHook {
                     XposedBridge.log(TAG + ": pinned windows kept above");
                 }
             } finally {
-                PIN_STAMPING.set(Boolean.FALSE);
+                PIN_STAMPING.remove();
             }
         }
     };
@@ -2705,23 +3120,29 @@ public final class SystemUIWindowDecorHook {
             }
             Integer id = taskId(param.args[0]);
             if (id != null) {
-                boolean wasPinned = PINNED_IDS.remove(id);
-                boolean wasKeepAwake = KEEP_AWAKE_IDS.remove(id);
-                TaskChrome removed = TASK_CHROME.remove(id);
-                if (removed != null && removed.task != null) {
-                    SURFACE_TO_TASK.remove(removed.task, removed);
-                }
-                WINDOW_ALPHA.remove(id);
-                ALPHA_MANUAL.remove(id);
-                if (wasPinned) {
-                    refreshPinnedSurfaces();
-                }
-                if (wasKeepAwake) {
-                    syncKeepAwakeWakeLock(systemUiContext);
-                }
-                if (!PINNED_IDS.isEmpty()) {
-                    applyPinOrder(pinOrderCover);
-                }
+                cleanupTaskState(id, null);
+            }
+        }
+    };
+
+    private static final View.OnClickListener PIN_CLICK_LISTENER = new View.OnClickListener() {
+        @Override
+        public void onClick(View view) {
+            WeakReference<Object> ref = PIN_DECORS.get(view);
+            Object target = ref == null ? null : ref.get();
+            if (target != null) {
+                togglePin(target, view);
+            }
+        }
+    };
+
+    private static final View.OnClickListener BACK_CLICK_LISTENER = new View.OnClickListener() {
+        @Override
+        public void onClick(View view) {
+            WeakReference<Object> ref = BACK_DECORS.get(view);
+            Object target = ref == null ? null : ref.get();
+            if (target != null) {
+                sendBackToWindow(target, view);
             }
         }
     };
@@ -2734,14 +3155,19 @@ public final class SystemUIWindowDecorHook {
         }
         View root = (View) rootObject;
         Context ctx = root.getContext();
-        boolean on = modificationsOn(root);
-        releaseStuckAlwaysOnTop(decor);
-        addBackButton(decor, root, on);
+        Object taskInfo = field(decor, "mTaskInfo");
+        int dispId = displayId(taskInfo, root);
+        boolean on = modificationsOnForDisplay(root, dispId);
+        releaseStuckAlwaysOnTop(decor, on);
+        addBackButton(decor, root, on && ModConfig.getBoolean(ctx, ModConfig.KEY_BACK_BUTTON_ENABLED, true));
         settleMaximizeButton(decor, root, on);
         hideFullscreenButton(root, on && ModConfig.getBoolean(ctx, ModConfig.KEY_HIDE_FULLSCREEN_BTN, true));
-        hideAppChevron(root, on && ModConfig.getBoolean(ctx, ModConfig.KEY_HIDE_APP_CHEVRON, true));
-        fitOpenMenu(root);
+        boolean hideChevron = on && ModConfig.getBoolean(ctx, ModConfig.KEY_HIDE_APP_CHEVRON, true);
+        hideAppChevron(root, hideChevron);
+        fitOpenMenu(root, hideChevron);
         rememberChrome(decor);
+        Integer id = taskId(taskInfo);
+        updateKeepAwakeDot(root, id, on);
         applyDefaultOpacity(decor, ctx, on);
         if (!KEEP_AWAKE_IDS.isEmpty()) {
             syncKeepAwakeWakeLock(ctx);
@@ -2749,8 +3175,8 @@ public final class SystemUIWindowDecorHook {
         View minimize = findSysUiView(root, IDX_MINIMIZE_WINDOW);
         if (minimize == null || !(minimize.getParent() instanceof ViewGroup)) {
             if (on) {
-                raisePinned(surfaceFor(taskId(field(decor, "mTaskInfo"))));
-            } else {
+                raisePinned();
+            } else if (!hasAnyModifiedDisplay()) {
                 resetWindowAlphas();
             }
             return;
@@ -2759,11 +3185,12 @@ public final class SystemUIWindowDecorHook {
         View pin = findPin(group);
         boolean wantPin = on && ModConfig.getBoolean(ctx, ModConfig.KEY_PIN_BUTTON_ENABLED, true);
         if (!wantPin) {
-            if (!PINNED_IDS.isEmpty()) {
-                PINNED_IDS.clear();
-                refreshPinnedSurfaces();
+            if (!PINNED_IDS.isEmpty() && (!ModConfig.isModuleEnabled(ctx)
+                    || !ModConfig.getBoolean(ctx, ModConfig.KEY_PIN_BUTTON_ENABLED, true)
+                    || !hasAnyModifiedDisplay())) {
+                releaseAllPinnedLayers();
             }
-            if (!on) {
+            if (!on && !hasAnyModifiedDisplay()) {
                 resetWindowAlphas();
             }
             if (pin != null) {
@@ -2772,19 +3199,21 @@ public final class SystemUIWindowDecorHook {
             return;
         }
         if (pin == null) {
-            pin = new ImageView(minimize.getContext());
-            pin.setTag(PIN_TAG);
-            pin.setMinimumWidth(0);
-            pin.setMinimumHeight(0);
-            pin.setPadding(0, 0, 0, 0);
+            ImageView created = new ImageView(minimize.getContext());
+            created.setTag(PIN_TAG);
+            created.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+            created.setMinimumWidth(0);
+            created.setMinimumHeight(0);
             int index = group.indexOfChild(minimize);
             if (index < 0) {
-                group.addView(pin);
+                group.addView(created);
             } else {
-                group.addView(pin, index);
+                group.addView(created, index);
             }
-            copyPinSize(minimize, pin);
-            copyBackground(minimize, pin);
+            copyPinSize(minimize, created);
+            SysUiHelpers.copyBackground(minimize, created);
+            created.setOnClickListener(PIN_CLICK_LISTENER);
+            pin = created;
             if (!loggedPin) {
                 loggedPin = true;
                 XposedBridge.log(TAG + ": pin button added");
@@ -2792,28 +3221,17 @@ public final class SystemUIWindowDecorHook {
         }
         PIN_DECORS.put(pin, new WeakReference<Object>(decor));
         pin.setVisibility(View.VISIBLE);
-        Integer id = taskId(field(decor, "mTaskInfo"));
         boolean pinned = id != null && PINNED_IDS.contains(id);
         paintPin(pin, pinned);
         if (pin instanceof ImageView) {
             matchPinColor(minimize, (ImageView) pin);
         }
-        pin.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View view) {
-                WeakReference<Object> ref = PIN_DECORS.get(view);
-                Object target = ref == null ? null : ref.get();
-                if (target != null) {
-                    togglePin(target, view);
-                }
-            }
-        });
-        raisePinned(surfaceFor(id));
+        raisePinned();
     }
 
     private static final String MAXIMIZE_FULLSCREEN_TOOLTIP = "Maximize/Fullscreen";
-    private static final WeakHashMap<View, CharSequence> ORIGINAL_MAXIMIZE_TOOLTIPS =
-            new WeakHashMap<View, CharSequence>();
+    private static final Map<View, CharSequence> ORIGINAL_MAXIMIZE_TOOLTIPS =
+            Collections.synchronizedMap(new WeakHashMap<View, CharSequence>());
 
     private static void settleMaximizeButton(Object decor, View root, boolean on) {
         View maximize = findSysUiView(root, IDX_MAXIMIZE_BUTTON);
@@ -2927,6 +3345,20 @@ public final class SystemUIWindowDecorHook {
         }
     }
 
+    private static final class OriginalAppInfoButton {
+        final CharSequence text;
+        final CharSequence contentDesc;
+        final Drawable drawable;
+        final ImageView.ScaleType scaleType;
+        OriginalAppInfoButton(CharSequence text, CharSequence contentDesc,
+                              Drawable drawable, ImageView.ScaleType scaleType) {
+            this.text = text;
+            this.contentDesc = contentDesc;
+            this.drawable = drawable;
+            this.scaleType = scaleType;
+        }
+    }
+
     private static final XC_MethodHook REWRITE_APP_MENU = new XC_MethodHook() {
         @Override
         protected void afterHookedMethod(MethodHookParam param) {
@@ -2935,20 +3367,25 @@ public final class SystemUIWindowDecorHook {
                 if (menu == null) {
                     return;
                 }
-                if (!modificationsOn(menu)) {
+                int dispId = displayId(field(param.thisObject, "mTaskInfo"), menu);
+                View removeBtn = findSysUiView(menu, IDX_REMOVE_FROM_WORKSPACE);
+                if (!modificationsOnForDisplay(menu, dispId)) {
+                    restoreAppInfo(removeBtn);
                     removeChildByTag(menu, SLIDER_TAG);
                     removeChildByTag(menu, TOOLS_TAG);
                     return;
                 }
                 Context ctx = menu.getContext();
                 if (!ModConfig.getBoolean(ctx, ModConfig.KEY_HEADER_MENU_CUSTOM_ENABLED, true)) {
+                    restoreAppInfo(removeBtn);
                     removeChildByTag(menu, SLIDER_TAG);
                     removeChildByTag(menu, TOOLS_TAG);
                     return;
                 }
-                View removeBtn = findSysUiView(menu, IDX_REMOVE_FROM_WORKSPACE);
                 if (ModConfig.getBoolean(ctx, ModConfig.KEY_ADD_APP_INFO_BTN, true)) {
                     rewriteAppInfo(removeBtn, param.thisObject);
+                } else {
+                    restoreAppInfo(removeBtn);
                 }
                 if (ModConfig.getBoolean(ctx, ModConfig.KEY_ADD_TRANSPARENCY_SLIDER, true)) {
                     ensureOpacitySlider(menu, param.thisObject);
@@ -2970,7 +3407,7 @@ public final class SystemUIWindowDecorHook {
     };
 
     private static void removeChildByTag(ViewGroup parent, String tag) {
-        View existing = findChildByTag(parent, tag);
+        View existing = SysUiHelpers.findChildByTag(parent, tag);
         if (existing != null) {
             parent.removeView(existing);
         }
@@ -2986,11 +3423,11 @@ public final class SystemUIWindowDecorHook {
                 }
                 ViewGroup vg = (ViewGroup) root;
                 int extra = 0;
-                View slider = findChildByTag(vg, SLIDER_TAG);
+                View slider = SysUiHelpers.findChildByTag(vg, SLIDER_TAG);
                 if (slider != null) {
                     extra += sliderBlockHeight(slider, param.thisObject);
                 }
-                View tools = findChildByTag(vg, TOOLS_TAG);
+                View tools = SysUiHelpers.findChildByTag(vg, TOOLS_TAG);
                 if (tools != null) {
                     extra += sliderBlockHeight(tools, param.thisObject);
                 }
@@ -3023,11 +3460,18 @@ public final class SystemUIWindowDecorHook {
             return;
         }
         Object text = field(button, "mTextView");
+        Object icon = field(button, "mIconView");
+        if (!ORIGINAL_APP_INFO.containsKey(button)) {
+            CharSequence origText = text instanceof TextView ? ((TextView) text).getText() : null;
+            Drawable origDrawable = icon instanceof ImageView ? ((ImageView) icon).getDrawable() : null;
+            ImageView.ScaleType origScale = icon instanceof ImageView ? ((ImageView) icon).getScaleType() : null;
+            ORIGINAL_APP_INFO.put(button, new OriginalAppInfoButton(
+                    origText, button.getContentDescription(), origDrawable, origScale));
+        }
         if (text instanceof TextView) {
             ((TextView) text).setText("App info");
         }
         button.setContentDescription("App info");
-        Object icon = field(button, "mIconView");
         if (icon instanceof ImageView) {
             ImageView iv = (ImageView) icon;
             Drawable existing = iv.getDrawable();
@@ -3041,7 +3485,7 @@ public final class SystemUIWindowDecorHook {
             } else if (origH > 0) {
                 targetSize = origH;
             } else {
-                targetSize = px(iv.getContext(), 20);
+                targetSize = SysUiHelpers.px(iv.getContext(), 20);
             }
             iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
             iv.setImageDrawable(new SquareBitmapDrawable(iv.getResources(), infoBitmap(), targetSize));
@@ -3054,32 +3498,64 @@ public final class SystemUIWindowDecorHook {
         });
     }
 
-    private static void ensureOpacitySlider(ViewGroup menu, final Object policy) {
-        if (findChildByTag(menu, SLIDER_TAG) != null) {
+    private static void restoreAppInfo(View button) {
+        if (button == null) {
             return;
         }
-        Context context = menu.getContext();
-        if (context == null) {
+        OriginalAppInfoButton orig = ORIGINAL_APP_INFO.remove(button);
+        if (orig == null) {
             return;
         }
-        LinearLayout row = new LinearLayout(context);
-        row.setOrientation(LinearLayout.VERTICAL);
-        row.setTag(SLIDER_TAG);
-        int pad = px(context, 12);
-        row.setPadding(pad, px(context, 8), pad, px(context, 4));
-        TextView label = new TextView(context);
-        label.setText("Transparency");
-        label.setTextColor(menuTextColor(findSysUiView(menu, IDX_REMOVE_FROM_WORKSPACE)));
-        row.addView(label);
-        SeekBar bar = new SeekBar(context);
-        bar.setMax(100);
-        bar.setContentDescription("Window transparency");
+        Object text = field(button, "mTextView");
+        if (text instanceof TextView && orig.text != null) {
+            ((TextView) text).setText(orig.text);
+        }
+        if (orig.contentDesc != null) {
+            button.setContentDescription(orig.contentDesc);
+        }
+        Object icon = field(button, "mIconView");
+        if (icon instanceof ImageView) {
+            ImageView iv = (ImageView) icon;
+            if (orig.scaleType != null) {
+                iv.setScaleType(orig.scaleType);
+            }
+            if (orig.drawable != null) {
+                iv.setImageDrawable(orig.drawable);
+            }
+        }
+    }
+
+    private static String opacityLabelText(int pct) {
+        return "Opacity: " + pct + "%";
+    }
+
+    private static void bindOpacitySlider(
+            final TextView label, final SeekBar bar, final Object policy) {
         Integer id = taskId(field(policy, "mTaskInfo"));
         Float stored = id == null ? null : WINDOW_ALPHA.get(id);
-        bar.setProgress(stored == null ? 100 : progressForAlpha(stored.floatValue()));
+        float alpha = stored == null ? 1f : stored.floatValue();
+        int pct = Math.round(alpha * 100f);
+        label.setText(opacityLabelText(pct));
+        bar.setOnSeekBarChangeListener(null);
+        bar.setProgress(progressForAlpha(alpha));
+        label.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                Integer task = taskId(field(policy, "mTaskInfo"));
+                if (task == null) {
+                    return;
+                }
+                ALPHA_MANUAL.add(task);
+                setWindowAlpha(task.intValue(), 1f);
+                bar.setProgress(100);
+                label.setText(opacityLabelText(100));
+            }
+        });
         bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                float nextAlpha = alphaForProgress(progress);
+                label.setText(opacityLabelText(Math.round(nextAlpha * 100f)));
                 if (!fromUser) {
                     return;
                 }
@@ -3088,7 +3564,7 @@ public final class SystemUIWindowDecorHook {
                     return;
                 }
                 ALPHA_MANUAL.add(task);
-                setWindowAlpha(task.intValue(), alphaForProgress(progress));
+                setWindowAlpha(task.intValue(), nextAlpha);
             }
 
             @Override
@@ -3097,16 +3573,49 @@ public final class SystemUIWindowDecorHook {
             @Override
             public void onStopTrackingTouch(SeekBar seekBar) {}
         });
+    }
+
+    private static void ensureOpacitySlider(ViewGroup menu, final Object policy) {
+        View existing = SysUiHelpers.findChildByTag(menu, SLIDER_TAG);
+        if (existing instanceof ViewGroup) {
+            View lbl = SysUiHelpers.findChildByTag((ViewGroup) existing, SLIDER_LABEL_TAG);
+            View sb = SysUiHelpers.findChildByTag((ViewGroup) existing, SLIDER_BAR_TAG);
+            if (lbl instanceof TextView && sb instanceof SeekBar) {
+                ((TextView) lbl).setTextColor(menuTextColor(findSysUiView(menu, IDX_REMOVE_FROM_WORKSPACE)));
+                bindOpacitySlider((TextView) lbl, (SeekBar) sb, policy);
+                return;
+            }
+            menu.removeView(existing);
+        }
+        Context context = menu.getContext();
+        if (context == null) {
+            return;
+        }
+        LinearLayout row = new LinearLayout(context);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setTag(SLIDER_TAG);
+        int pad = SysUiHelpers.px(context, 12);
+        row.setPadding(pad, SysUiHelpers.px(context, 8), pad, SysUiHelpers.px(context, 4));
+        TextView label = new TextView(context);
+        label.setTag(SLIDER_LABEL_TAG);
+        label.setTextColor(menuTextColor(findSysUiView(menu, IDX_REMOVE_FROM_WORKSPACE)));
+        label.setTooltipText("Tap to reset to 100%");
+        row.addView(label);
+        SeekBar bar = new SeekBar(context);
+        bar.setTag(SLIDER_BAR_TAG);
+        bar.setMax(100);
+        bar.setContentDescription("Window opacity");
+        bindOpacitySlider(label, bar, policy);
         row.addView(bar, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        params.bottomMargin = px(context, 4);
+        params.bottomMargin = SysUiHelpers.px(context, 4);
         row.setLayoutParams(params);
         menu.addView(row, 0);
         if (!loggedMenu) {
             loggedMenu = true;
-            XposedBridge.log(TAG + ": app menu shows transparency and app info");
+            XposedBridge.log(TAG + ": app menu shows opacity and app info");
         }
     }
 
@@ -3116,23 +3625,32 @@ public final class SystemUIWindowDecorHook {
             return;
         }
         final Integer tid = taskId(field(policy, "mTaskInfo"));
-        View existingRow = findChildByTag(menu, TOOLS_TAG);
+        View existingRow = SysUiHelpers.findChildByTag(menu, TOOLS_TAG);
         if (existingRow instanceof ViewGroup) {
-            View existingKeep = findChildByTag((ViewGroup) existingRow, KEEP_AWAKE_BTN_TAG);
+            View existingCenter = SysUiHelpers.findChildByTag((ViewGroup) existingRow, CENTER_BTN_TAG);
+            if (existingCenter instanceof Button) {
+                existingCenter.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        centerTaskWindow(policy, context);
+                    }
+                });
+            }
+            View existingKeep = SysUiHelpers.findChildByTag((ViewGroup) existingRow, KEEP_AWAKE_BTN_TAG);
             if (existingKeep instanceof Button) {
                 bindKeepAwakeButton((Button) existingKeep, context, tid, policy);
             }
             return;
         }
         int textColor = menuTextColor(findSysUiView(menu, IDX_REMOVE_FROM_WORKSPACE));
-        DisplayMetrics dm = context.getResources().getDisplayMetrics();
         LinearLayout row = new LinearLayout(context);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setTag(TOOLS_TAG);
-        int pad = px(context, 12);
-        row.setPadding(pad, px(context, 2), pad, px(context, 6));
+        int pad = SysUiHelpers.px(context, 12);
+        row.setPadding(pad, SysUiHelpers.px(context, 2), pad, SysUiHelpers.px(context, 6));
 
-        Button centerBtn = createPillToolButton(context, "Center", textColor, dm);
+        Button centerBtn = createPillToolButton(context, "Center", textColor);
+        centerBtn.setTag(CENTER_BTN_TAG);
         centerBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -3142,20 +3660,20 @@ public final class SystemUIWindowDecorHook {
 
         boolean initKeep = tid != null && KEEP_AWAKE_IDS.contains(tid);
         final Button keepAwakeBtn = createPillToolButton(
-                context, initKeep ? "Keep Awake: ON" : "Keep Awake", textColor, dm);
+                context, initKeep ? "Keep Awake: ON" : "Keep Awake", textColor);
         keepAwakeBtn.setTag(KEEP_AWAKE_BTN_TAG);
         bindKeepAwakeButton(keepAwakeBtn, context, tid, policy);
 
         LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        lp1.rightMargin = px(context, 6);
+        lp1.rightMargin = SysUiHelpers.px(context, 6);
         LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         row.addView(centerBtn, lp1);
         row.addView(keepAwakeBtn, lp2);
         LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rowLp.bottomMargin = px(context, 4);
+        rowLp.bottomMargin = SysUiHelpers.px(context, 4);
         row.setLayoutParams(rowLp);
-        int idx = findChildByTag(menu, SLIDER_TAG) != null ? 1 : 0;
+        int idx = SysUiHelpers.findChildByTag(menu, SLIDER_TAG) != null ? 1 : 0;
         menu.addView(row, idx);
     }
 
@@ -3170,29 +3688,105 @@ public final class SystemUIWindowDecorHook {
                     return;
                 }
                 Object latestInfo = field(policy, "mTaskInfo");
-                if (latestInfo != null) {
-                    TaskChrome chrome = TASK_CHROME.get(tid);
-                    if (chrome != null) {
-                        chrome.info = latestInfo;
-                    }
+                TaskChrome chrome = TASK_CHROME.get(tid);
+                if (latestInfo != null && chrome != null) {
+                    chrome.info = latestInfo;
                 }
                 boolean next;
-                synchronized (KEEP_AWAKE_IDS) {
-                    if (KEEP_AWAKE_IDS.contains(tid)) {
-                        KEEP_AWAKE_IDS.remove(tid);
-                        next = false;
-                    } else {
-                        KEEP_AWAKE_IDS.add(tid);
-                        next = true;
-                    }
+                if (KEEP_AWAKE_IDS.remove(tid)) {
+                    next = false;
+                } else {
+                    KEEP_AWAKE_IDS.add(tid);
+                    next = true;
                 }
                 syncKeepAwakeWakeLock(context);
+                if (chrome != null && chrome.host != null) {
+                    Object res = field(chrome.host, "mResult");
+                    Object rootObj = res == null ? null : field(res, "mRootView");
+                    if (rootObj instanceof View) {
+                        updateKeepAwakeDot((View) rootObj, tid, true);
+                    }
+                }
                 keepAwakeBtn.setText(next ? "Keep Awake: ON" : "Keep Awake");
                 Toast.makeText(context,
                         next ? "Keep Screen Awake enabled" : "Keep Screen Awake disabled",
                         Toast.LENGTH_SHORT).show();
             }
         });
+    }
+
+    private static void updateKeepAwakeDot(View root, Integer taskId, boolean on) {
+        if (root == null) {
+            return;
+        }
+        View anchor = findSysUiView(root, IDX_OPEN_MENU_BUTTON);
+        if (anchor == null) {
+            anchor = findSysUiView(root, IDX_APP_ICON);
+        }
+        if (anchor == null || !(anchor.getParent() instanceof ViewGroup)) {
+            return;
+        }
+        ViewGroup parent = (ViewGroup) anchor.getParent();
+        View dot = SysUiHelpers.findChildByTag(parent, KEEP_AWAKE_DOT_TAG);
+        boolean active = on && taskId != null && KEEP_AWAKE_IDS.contains(taskId);
+        if (!active) {
+            if (dot != null) {
+                dot.setVisibility(View.GONE);
+            }
+            return;
+        }
+        if (dot == null) {
+            Context ctx = anchor.getContext();
+            View created = new View(ctx);
+            created.setTag(KEEP_AWAKE_DOT_TAG);
+            int size = SysUiHelpers.px(ctx, 6);
+            GradientDrawable circle = new GradientDrawable();
+            circle.setShape(GradientDrawable.OVAL);
+            circle.setColor(0xFF4ADE80);
+            created.setBackground(circle);
+            created.setContentDescription("Keep Awake active");
+            created.setTooltipText("Keep Awake active");
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(size, size);
+            lp.gravity = Gravity.CENTER_VERTICAL;
+            lp.setMarginStart(SysUiHelpers.px(ctx, 4));
+            lp.setMarginEnd(SysUiHelpers.px(ctx, 2));
+            int anchorIdx = parent.indexOfChild(anchor);
+            parent.addView(created, anchorIdx >= 0 ? anchorIdx + 1 : parent.getChildCount(), lp);
+            dot = created;
+        }
+        dot.setVisibility(View.VISIBLE);
+    }
+
+    private static void registerScreenOffReceiver(Context ctx) {
+        if (screenOffReceiverRegistered || ctx == null) {
+            return;
+        }
+        synchronized (WAKE_LOCK_GUARD) {
+            if (screenOffReceiverRegistered) {
+                return;
+            }
+            try {
+                IntentFilter filter = new IntentFilter(Intent.ACTION_SCREEN_OFF);
+                ctx.registerReceiver(new BroadcastReceiver() {
+                    @Override
+                    public void onReceive(Context context, Intent intent) {
+                        releaseKeepAwakeWakeLockNow("screen off");
+                    }
+                }, filter);
+                screenOffReceiverRegistered = true;
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void releaseKeepAwakeWakeLockNow(String reason) {
+        synchronized (WAKE_LOCK_GUARD) {
+            try {
+                if (keepAwakeWakeLock != null && keepAwakeWakeLock.isHeld()) {
+                    keepAwakeWakeLock.release();
+                    XposedBridge.log(TAG + ": Keep Awake wake lock released (" + reason + ")");
+                }
+            } catch (Throwable ignored) {}
+        }
     }
 
     private static boolean isTaskInfoVisible(Object taskInfo) {
@@ -3211,9 +3805,10 @@ public final class SystemUIWindowDecorHook {
     }
 
     /**
-     * Holds a SCREEN_BRIGHT_WAKE_LOCK in SystemUI whenever at least one visible window has
-     * Keep Awake enabled. View.setKeepScreenOn() on a SurfaceControlViewHost caption view is
-     * ignored by WindowlessWindowManager, so a real PowerManager wake lock is required.
+     * Holds a SCREEN_BRIGHT_WAKE_LOCK (with a renewable 4-hour safety timeout) in SystemUI
+     * whenever at least one visible window has Keep Awake enabled. View.setKeepScreenOn() on a
+     * SurfaceControlViewHost caption view is ignored by WindowlessWindowManager, so a real
+     * PowerManager wake lock is required.
      */
     @SuppressWarnings("deprecation")
     private static void syncKeepAwakeWakeLock(Context ctx) {
@@ -3227,10 +3822,7 @@ public final class SystemUIWindowDecorHook {
         }
         boolean shouldHold = false;
         if (allowed && !KEEP_AWAKE_IDS.isEmpty()) {
-            ArrayList<Integer> ids = new ArrayList<Integer>();
-            synchronized (KEEP_AWAKE_IDS) {
-                ids.addAll(KEEP_AWAKE_IDS);
-            }
+            ArrayList<Integer> ids = new ArrayList<Integer>(KEEP_AWAKE_IDS);
             for (int i = 0; i < ids.size(); i++) {
                 Integer id = ids.get(i);
                 TaskChrome chrome = TASK_CHROME.get(id);
@@ -3238,7 +3830,8 @@ public final class SystemUIWindowDecorHook {
                     KEEP_AWAKE_IDS.remove(id);
                     continue;
                 }
-                if (isTaskInfoVisible(chrome.info)) {
+                int dispId = displayId(chrome.info, null);
+                if (modificationsOnForDisplay(null, dispId) && isTaskInfoVisible(chrome.info)) {
                     shouldHold = true;
                     break;
                 }
@@ -3256,9 +3849,12 @@ public final class SystemUIWindowDecorHook {
                             keepAwakeWakeLock.setReferenceCounted(false);
                         }
                     }
-                    if (keepAwakeWakeLock != null && !keepAwakeWakeLock.isHeld()) {
-                        keepAwakeWakeLock.acquire();
-                        XposedBridge.log(TAG + ": Keep Awake wake lock acquired");
+                    if (keepAwakeWakeLock != null) {
+                        boolean wasHeld = keepAwakeWakeLock.isHeld();
+                        keepAwakeWakeLock.acquire(KEEP_AWAKE_WAKELOCK_TIMEOUT_MS);
+                        if (!wasHeld) {
+                            XposedBridge.log(TAG + ": Keep Awake wake lock acquired");
+                        }
                     }
                 } else {
                     if (keepAwakeWakeLock != null && keepAwakeWakeLock.isHeld()) {
@@ -3272,19 +3868,19 @@ public final class SystemUIWindowDecorHook {
         }
     }
 
-    private static Button createPillToolButton(Context ctx, String title, int textColor, DisplayMetrics dm) {
+    private static Button createPillToolButton(Context ctx, String title, int textColor) {
         Button b = new Button(ctx);
         b.setAllCaps(false);
         b.setText(title);
         b.setTextColor(textColor);
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        int padH = px(ctx, 8);
-        int padV = px(ctx, 5);
+        int padH = SysUiHelpers.px(ctx, 8);
+        int padV = SysUiHelpers.px(ctx, 5);
         b.setPadding(padH, padV, padH, padV);
         b.setMinHeight(0);
         b.setMinimumHeight(0);
         GradientDrawable bg = new GradientDrawable();
-        bg.setCornerRadius(px(ctx, 8));
+        bg.setCornerRadius(SysUiHelpers.px(ctx, 8));
         bg.setColor((textColor & 0x00FFFFFF) | 0x22000000);
         b.setBackground(bg);
         return b;
@@ -3301,9 +3897,7 @@ public final class SystemUIWindowDecorHook {
             Object organizer = field(chrome.host, "mTaskOrganizer");
             Object token = field(taskInfo, "token");
             if (organizer == null || token == null) return;
-            Object cfg = field(taskInfo, "configuration");
-            Object winCfg = field(cfg, "windowConfiguration");
-            Rect bounds = (Rect) XposedHelpers.callMethod(winCfg, "getBounds");
+            Rect bounds = taskBounds(taskInfo);
             if (bounds == null || bounds.isEmpty()) return;
 
             int screenW = 0;
@@ -3312,10 +3906,9 @@ public final class SystemUIWindowDecorHook {
             int stableBottom = 0;
             try {
                 Object displayController = field(chrome.host, "mDisplayController");
-                Integer displayIdObj = (Integer) field(taskInfo, "displayId");
-                int displayId = displayIdObj != null ? displayIdObj.intValue() : 0;
+                int dispId = displayId(taskInfo, null);
                 if (displayController != null) {
-                    Object displayLayout = XposedHelpers.callMethod(displayController, "getDisplayLayout", displayId);
+                    Object displayLayout = XposedHelpers.callMethod(displayController, "getDisplayLayout", dispId);
                     if (displayLayout != null) {
                         screenW = ((Integer) XposedHelpers.callMethod(displayLayout, "width")).intValue();
                         screenH = ((Integer) XposedHelpers.callMethod(displayLayout, "height")).intValue();
@@ -3345,29 +3938,52 @@ public final class SystemUIWindowDecorHook {
             }
             if (screenW <= 0 || screenH <= 0) return;
 
+            int usableH = Math.max(1, screenH - stableTop - stableBottom);
             int w = bounds.width();
             int h = bounds.height();
-            int usableH = Math.max(h, screenH - stableTop - stableBottom);
+            if (isTaskMaximizedDecor(chrome.host, taskInfo)
+                    || (w >= screenW && h >= usableH)) {
+                Rect saved = LAST_FREEFORM_BOUNDS.get(id);
+                if (saved != null && !saved.isEmpty()
+                        && (saved.width() < screenW || saved.height() < usableH)) {
+                    w = saved.width();
+                    h = saved.height();
+                } else {
+                    w = Math.round(screenW * 0.72f);
+                    h = Math.round(usableH * 0.78f);
+                }
+            }
+            w = Math.max(1, Math.min(w, screenW));
+            h = Math.max(1, Math.min(h, usableH));
             int left = Math.max(0, (screenW - w) / 2);
             int top = Math.max(stableTop, stableTop + (usableH - h) / 2);
             Rect centered = new Rect(left, top, left + w, top + h);
 
             if (surfaceValid(chrome.task)) {
+                Object txn = null;
                 try {
-                    Object txn = newTransaction(chrome.task);
-                    if (txn != null) {
+                    txn = newTransaction(chrome.task);
+                    if (txn != null && ensureApply(txn)) {
                         Class<?> surfaceClass = Class.forName(
                                 "android.view.SurfaceControl", false, chrome.task.getClass().getClassLoader());
-                        txn.getClass().getMethod("setPosition", surfaceClass, float.class, float.class)
-                                .invoke(txn, chrome.task, Float.valueOf((float) left), Float.valueOf((float) top));
-                        txn.getClass().getMethod("apply").invoke(txn);
+                        PIN_STAMPING.set(Boolean.TRUE);
+                        try {
+                            txn.getClass().getMethod("setPosition", surfaceClass, float.class, float.class)
+                                    .invoke(txn, chrome.task, Float.valueOf((float) left), Float.valueOf((float) top));
+                            applyMethod.invoke(txn);
+                        } finally {
+                            PIN_STAMPING.remove();
+                        }
                     }
-                } catch (Throwable ignored) {}
+                } catch (Throwable ignored) {
+                    PIN_STAMPING.remove();
+                } finally {
+                    SysUiHelpers.closeTransaction(txn);
+                }
             }
 
-            Class<?> wctClass = Class.forName(
-                    "android.window.WindowContainerTransaction", false, chrome.host.getClass().getClassLoader());
-            Object wct = wctClass.getDeclaredConstructor().newInstance();
+            Object wct = SysUiHelpers.newWct(chrome.host.getClass().getClassLoader());
+            if (wct == null) return;
             XposedHelpers.callMethod(wct, "setBounds", token, centered);
             try {
                 XposedHelpers.callMethod(wct, "reorder", token, true);
@@ -3378,25 +3994,10 @@ public final class SystemUIWindowDecorHook {
         }
     }
 
-    private static View findChildByTag(ViewGroup menu, String tag) {
-        for (int i = 0; i < menu.getChildCount(); i++) {
-            View child = menu.getChildAt(i);
-            if (child != null && tag.equals(child.getTag())) {
-                return child;
-            }
-        }
-        return null;
-    }
-
     private static int menuTextColor(View button) {
         Object text = button == null ? null : field(button, "mTextView");
-        if (text != null) {
-            try {
-                Object color = text.getClass().getMethod("getCurrentTextColor").invoke(text);
-                if (color instanceof Integer) {
-                    return ((Integer) color).intValue();
-                }
-            } catch (Throwable ignored) {}
+        if (text instanceof TextView) {
+            return ((TextView) text).getCurrentTextColor();
         }
         return 0xFFFFFFFF;
     }
@@ -3404,32 +4005,17 @@ public final class SystemUIWindowDecorHook {
     private static int sliderBlockHeight(View slider, Object policy) {
         Object width = field(policy, "mPopupWidth");
         int popupWidth = width instanceof Integer ? ((Integer) width).intValue() : 0;
-        int measured = measuredHeight(slider, popupWidth);
+        int measured = SysUiHelpers.measuredHeight(slider, popupWidth);
         if (measured <= 0) {
             Context context = slider.getContext();
-            measured = context == null ? 96 : px(context, 72);
+            measured = context == null ? 96 : SysUiHelpers.px(context, 72);
         }
         int margin = 0;
         ViewGroup.LayoutParams params = slider.getLayoutParams();
-        if (params != null) {
-            try {
-                margin = params.getClass().getField("bottomMargin").getInt(params);
-            } catch (Throwable ignored) {}
+        if (params instanceof ViewGroup.MarginLayoutParams) {
+            margin = ((ViewGroup.MarginLayoutParams) params).bottomMargin;
         }
         return measured + Math.max(margin, 0);
-    }
-
-    private static int measuredHeight(View view, int width) {
-        try {
-            int widthSpec = width > 0 ? (width & 0x3fffffff) | 0x40000000 : 0;
-            view.getClass().getMethod("measure", int.class, int.class)
-                    .invoke(view, Integer.valueOf(widthSpec), Integer.valueOf(0));
-            Object height = view.getClass().getMethod("getMeasuredHeight").invoke(view);
-            if (height instanceof Integer) {
-                return ((Integer) height).intValue();
-            }
-        } catch (Throwable ignored) {}
-        return 0;
     }
 
     private static void openAppInfo(Object policy, View view) {
@@ -3441,12 +4027,13 @@ public final class SystemUIWindowDecorHook {
             if (pkg == null) {
                 return;
             }
+            int dispId = displayId(info, view);
             Context context = view == null ? null : view.getContext();
-            if (!startAppDetails(context, pkg)) {
+            if (!SysUiHelpers.startAppDetails(context, pkg, dispId)) {
                 Object fallback = field(policy, "mContext");
                 Context second = fallback instanceof Context ? (Context) fallback : systemUiContext;
                 if (second != context) {
-                    startAppDetails(second, pkg);
+                    SysUiHelpers.startAppDetails(second, pkg, dispId);
                 }
             }
             if (!loggedAppInfo) {
@@ -3486,54 +4073,19 @@ public final class SystemUIWindowDecorHook {
         }
         String[] names = new String[] {"topActivity", "baseActivity", "realActivity", "origActivity"};
         for (int i = 0; i < names.length; i++) {
-            String pkg = packageName(field(taskInfo, names[i]));
+            String pkg = SysUiHelpers.packageName(field(taskInfo, names[i]));
             if (pkg != null) {
                 return pkg;
             }
         }
         Object intent = field(taskInfo, "baseIntent");
-        if (intent != null) {
-            try {
-                Object component = intent.getClass().getMethod("getComponent").invoke(intent);
-                String pkg = packageName(component);
-                if (pkg != null) {
-                    return pkg;
-                }
-            } catch (Throwable ignored) {}
-        }
-        return null;
-    }
-
-    private static String packageName(Object component) {
-        if (component == null) {
-            return null;
-        }
-        try {
-            Object pkg = component.getClass().getMethod("getPackageName").invoke(component);
-            if (pkg instanceof String && ((String) pkg).length() > 0) {
-                return (String) pkg;
+        if (intent instanceof Intent) {
+            String pkg = SysUiHelpers.packageName(((Intent) intent).getComponent());
+            if (pkg != null) {
+                return pkg;
             }
-        } catch (Throwable ignored) {}
+        }
         return null;
-    }
-
-    private static boolean startAppDetails(Context context, String pkg) {
-        if (context == null || pkg == null) {
-            return false;
-        }
-        try {
-            Class<?> intentClass = Class.forName("android.content.Intent");
-            Object intent = intentClass.getConstructor(String.class).newInstance(
-                    "android.settings.APPLICATION_DETAILS_SETTINGS");
-            Class<?> uriType = Class.forName("android.net.Uri");
-            Object uri = uriType.getMethod("parse", String.class).invoke(null, "package:" + pkg);
-            intentClass.getMethod("setData", uriType).invoke(intent, uri);
-            intentClass.getMethod("addFlags", int.class).invoke(intent, Integer.valueOf(0x10000000));
-            context.getClass().getMethod("startActivity", intentClass).invoke(context, intent);
-            return true;
-        } catch (Throwable error) {
-            return false;
-        }
     }
 
     private static float alphaForProgress(int progress) {
@@ -3580,20 +4132,21 @@ public final class SystemUIWindowDecorHook {
         if (systemUiContext == null) {
             return;
         }
-        if (!modificationsOn(null)) {
+        if (!hasAnyModifiedDisplay()) {
             resetWindowAlphas();
             return;
         }
-        ArrayList<TaskChrome> windows = new ArrayList<TaskChrome>();
-        synchronized (TASK_CHROME) {
-            windows.addAll(TASK_CHROME.values());
-        }
+        ArrayList<TaskChrome> windows = new ArrayList<TaskChrome>(TASK_CHROME.values());
         for (int i = 0; i < windows.size(); i++) {
             TaskChrome chrome = windows.get(i);
             if (chrome == null || chrome.host == null) {
                 continue;
             }
-            applyDefaultOpacity(chrome.host, systemUiContext, true);
+            int dispId = displayId(chrome.info, null);
+            boolean on = modificationsOnForDisplay(null, dispId);
+            if (on) {
+                applyDefaultOpacity(chrome.host, systemUiContext, true);
+            }
         }
     }
 
@@ -3608,12 +4161,14 @@ public final class SystemUIWindowDecorHook {
             }
             WINDOW_ALPHA.put(key, Float.valueOf(alpha));
         }
+        hasWindowAlphas = !WINDOW_ALPHA.isEmpty();
         TaskChrome chrome = TASK_CHROME.get(key);
         if (chrome == null || !surfaceValid(chrome.task)) {
             return;
         }
+        Object txn = null;
         try {
-            Object txn = newTransaction(chrome.task);
+            txn = newTransaction(chrome.task);
             if (txn == null || !ensureAlpha(txn) || !ensureApply(txn)) {
                 return;
             }
@@ -3622,27 +4177,28 @@ public final class SystemUIWindowDecorHook {
                 alphaMethod.invoke(txn, chrome.task, Float.valueOf(alpha));
                 applyMethod.invoke(txn);
             } finally {
-                PIN_STAMPING.set(Boolean.FALSE);
+                PIN_STAMPING.remove();
             }
         } catch (Throwable error) {
-            PIN_STAMPING.set(Boolean.FALSE);
+            PIN_STAMPING.remove();
+        } finally {
+            SysUiHelpers.closeTransaction(txn);
         }
     }
 
     private static void restampWindowAlphas() {
-        if (WINDOW_ALPHA.isEmpty()) {
+        if (!hasWindowAlphas) {
             return;
         }
         ArrayList<Integer> ids = new ArrayList<Integer>();
         ArrayList<Float> values = new ArrayList<Float>();
-        synchronized (WINDOW_ALPHA) {
-            if (WINDOW_ALPHA.isEmpty()) {
-                return;
-            }
-            for (Map.Entry<Integer, Float> entry : WINDOW_ALPHA.entrySet()) {
-                ids.add(entry.getKey());
-                values.add(entry.getValue());
-            }
+        for (Map.Entry<Integer, Float> entry : WINDOW_ALPHA.entrySet()) {
+            ids.add(entry.getKey());
+            values.add(entry.getValue());
+        }
+        if (ids.isEmpty()) {
+            hasWindowAlphas = false;
+            return;
         }
         Object txn = null;
         try {
@@ -3667,22 +4223,22 @@ public final class SystemUIWindowDecorHook {
                     applyMethod.invoke(txn);
                 }
             } finally {
-                PIN_STAMPING.set(Boolean.FALSE);
+                PIN_STAMPING.remove();
             }
         } catch (Throwable ignored) {
-            PIN_STAMPING.set(Boolean.FALSE);
+            PIN_STAMPING.remove();
+        } finally {
+            SysUiHelpers.closeTransaction(txn);
         }
     }
 
     private static void resetWindowAlphas() {
-        if (WINDOW_ALPHA.isEmpty()) {
+        if (!hasWindowAlphas && WINDOW_ALPHA.isEmpty()) {
             return;
         }
-        ArrayList<Integer> ids = new ArrayList<Integer>();
-        synchronized (WINDOW_ALPHA) {
-            ids.addAll(WINDOW_ALPHA.keySet());
-            WINDOW_ALPHA.clear();
-        }
+        ArrayList<Integer> ids = new ArrayList<Integer>(WINDOW_ALPHA.keySet());
+        WINDOW_ALPHA.clear();
+        hasWindowAlphas = false;
         ALPHA_MANUAL.clear();
         Object txn = null;
         try {
@@ -3707,10 +4263,12 @@ public final class SystemUIWindowDecorHook {
                     applyMethod.invoke(txn);
                 }
             } finally {
-                PIN_STAMPING.set(Boolean.FALSE);
+                PIN_STAMPING.remove();
             }
         } catch (Throwable ignored) {
-            PIN_STAMPING.set(Boolean.FALSE);
+            PIN_STAMPING.remove();
+        } finally {
+            SysUiHelpers.closeTransaction(txn);
         }
     }
 
@@ -3726,19 +4284,6 @@ public final class SystemUIWindowDecorHook {
         } catch (Throwable error) {
             return false;
         }
-    }
-
-    private static int px(Context context, int dp) {
-        float density = 2f;
-        try {
-            Object resources = context.getClass().getMethod("getResources").invoke(context);
-            Object metrics = resources.getClass().getMethod("getDisplayMetrics").invoke(resources);
-            density = metrics.getClass().getField("density").getFloat(metrics);
-        } catch (Throwable ignored) {}
-        if (density < 1f) {
-            density = 1f;
-        }
-        return Math.round(dp * density);
     }
 
     /**
@@ -3891,12 +4436,13 @@ public final class SystemUIWindowDecorHook {
             placeBackButton(icon != null ? icon : anchor, created);
             View minimize = findSysUiView(root, IDX_MINIMIZE_WINDOW);
             if (minimize != null) {
-                copyBackground(minimize, created);
+                SysUiHelpers.copyBackground(minimize, created);
                 matchPinColor(minimize, created);
             }
             created.setImageBitmap(backBitmap());
             created.setContentDescription("Back");
             setPinHover(created, "Back");
+            created.setOnClickListener(BACK_CLICK_LISTENER);
             back = created;
             if (!loggedBack) {
                 loggedBack = true;
@@ -3904,6 +4450,12 @@ public final class SystemUIWindowDecorHook {
             }
         } else {
             placeBackButton(icon != null ? icon : anchor, back);
+            if (back instanceof ImageView) {
+                View minimize = findSysUiView(root, IDX_MINIMIZE_WINDOW);
+                if (minimize != null) {
+                    matchPinColor(minimize, (ImageView) back);
+                }
+            }
         }
         BACK_DECORS.put(back, new WeakReference<Object>(decor));
         back.setVisibility(View.VISIBLE);
@@ -3911,25 +4463,17 @@ public final class SystemUIWindowDecorHook {
             back.setAlpha(1f);
             ((ImageView) back).setImageAlpha(255);
         }
-        back.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View view) {
-                WeakReference<Object> ref = BACK_DECORS.get(view);
-                Object target = ref == null ? null : ref.get();
-                if (target == null) {
-                    return;
-                }
-                sendBackToWindow(target, view);
-            }
-        });
     }
 
     /**
      * The menu chip keeps its click listener. Its black plate was wider than the round
      * icon and covered the first tab, so the plate is removed and the control is squared
-     * to the icon height.
+     * to the icon height when chevron hiding is active.
      */
-    private static void fitOpenMenu(View root) {
+    private static void fitOpenMenu(View root, boolean hideChevron) {
+        if (!hideChevron) {
+            return;
+        }
         View menu = findSysUiView(root, IDX_OPEN_MENU_BUTTON);
         final View icon = findSysUiView(root, IDX_APP_ICON);
         if (!(menu instanceof ViewGroup) || icon == null) {
@@ -3945,7 +4489,11 @@ public final class SystemUIWindowDecorHook {
             @Override
             public void onLayoutChange(View v, int left, int top, int right, int bottom,
                     int oldLeft, int oldTop, int oldRight, int oldBottom) {
-                stripChip(group, icon);
+                int dispId = SysUiHelpers.getViewDisplayId(group);
+                if (modificationsOnForDisplay(group, dispId)
+                        && ModConfig.getBoolean(group.getContext(), ModConfig.KEY_HIDE_APP_CHEVRON, true)) {
+                    stripChip(group, icon);
+                }
             }
         });
     }
@@ -4071,13 +4619,13 @@ public final class SystemUIWindowDecorHook {
     private static final ThreadLocal<Rect> IMMERSIVE_BOUNDS = new ThreadLocal<Rect>();
 
     /** Back goes to this window's task only, after that task is the focused one. */
-    private static void sendBackToWindow(Object decor, View button) {
+    private static void sendBackToWindow(Object decor, final View button) {
         Object task = field(decor, "mTaskInfo");
         Integer id = taskId(task);
         if (id == null || button == null) {
             return;
         }
-        int displayId = displayId(task, button);
+        final int dispId = displayId(task, button);
         try {
             Class<?> manager = Class.forName("android.app.ActivityTaskManager");
             Object service = manager.getMethod("getService").invoke(null);
@@ -4089,33 +4637,41 @@ public final class SystemUIWindowDecorHook {
             }
             return;
         }
-        long when = SystemClock.uptimeMillis();
-        injectBack(button.getContext(), displayId, KeyEvent.ACTION_DOWN, when);
-        injectBack(button.getContext(), displayId, KeyEvent.ACTION_UP, when);
+        final Context ctx = button.getContext();
+        SysUiHelpers.MAIN_HANDLER.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                long when = SystemClock.uptimeMillis();
+                injectBack(ctx, dispId, KeyEvent.ACTION_DOWN, when);
+                injectBack(ctx, dispId, KeyEvent.ACTION_UP, when);
+            }
+        }, 35L);
     }
 
     private static int displayId(Object task, View button) {
-        try {
-            if (button.getDisplay() != null) {
-                return button.getDisplay().getDisplayId();
-            }
-        } catch (Throwable ignored) {}
-        Class<?> type = task == null ? null : task.getClass();
-        while (type != null && type != Object.class) {
+        if (button != null) {
             try {
-                Field found = type.getDeclaredField("displayId");
-                found.setAccessible(true);
-                return found.getInt(task);
-            } catch (Throwable ignored) {
-                type = type.getSuperclass();
-            }
+                if (button.getDisplay() != null) {
+                    return button.getDisplay().getDisplayId();
+                }
+            } catch (Throwable ignored) {}
         }
-        return 0;
+        Object dispObj = field(task, "displayId");
+        if (dispObj instanceof Integer) {
+            return ((Integer) dispObj).intValue();
+        }
+        return Display.DEFAULT_DISPLAY;
     }
 
     private static boolean injectBack(Context context, int displayId, int action, long when) {
+        if (context == null) {
+            return false;
+        }
         try {
-            KeyEvent event = new KeyEvent(when, when, action, KeyEvent.KEYCODE_BACK, 0);
+            KeyEvent event = new KeyEvent(
+                    when, when, action, KeyEvent.KEYCODE_BACK, 0, 0,
+                    KeyCharacterMap.VIRTUAL_KEYBOARD, 0, KeyEvent.FLAG_FROM_SYSTEM,
+                    InputDevice.SOURCE_KEYBOARD);
             try {
                 event.getClass().getMethod("setDisplayId", int.class).invoke(event, Integer.valueOf(displayId));
             } catch (Throwable ignored) {}
@@ -4180,16 +4736,35 @@ public final class SystemUIWindowDecorHook {
                 refreshPinnedSurfaces();
                 releasePinLayer(decor);
             } else {
+                TaskChrome chrome = TASK_CHROME.get(id);
+                if (chrome != null) {
+                    chrome.front = NEXT_FRONT_RANK.incrementAndGet();
+                }
                 PINNED_IDS.add(id);
                 refreshPinnedSurfaces();
-                raisePinned(null);
+                raisePinned();
             }
             paintPin(button, !pinned);
             XposedBridge.log(TAG + ": window pin " + (!pinned ? "on" : "off"));
         } catch (Throwable ignored) {}
     }
 
-    private static void releaseStuckAlwaysOnTop(Object decor) {
+    private static void releaseAllPinnedLayers() {
+        ArrayList<Integer> ids = new ArrayList<Integer>(PINNED_IDS);
+        PINNED_IDS.clear();
+        refreshPinnedSurfaces();
+        for (int i = 0; i < ids.size(); i++) {
+            TaskChrome chrome = TASK_CHROME.get(ids.get(i));
+            if (chrome != null && chrome.host != null) {
+                releasePinLayer(chrome.host);
+            }
+        }
+    }
+
+    private static void releaseStuckAlwaysOnTop(Object decor, boolean on) {
+        if (!on) {
+            return;
+        }
         Object task = field(decor, "mTaskInfo");
         Integer id = taskId(task);
         if (id == null || CLEARED_ALWAYS_ON_TOP.contains(id) || !taskIsAlwaysOnTop(task)) {
@@ -4209,11 +4784,12 @@ public final class SystemUIWindowDecorHook {
             if (task == null || organizer == null || token == null) {
                 return false;
             }
-            Class<?> wctClass = Class.forName(
-                    "android.window.WindowContainerTransaction", false, decor.getClass().getClassLoader());
-            Object wct = wctClass.getDeclaredConstructor().newInstance();
+            Object wct = SysUiHelpers.newWct(decor.getClass().getClassLoader());
+            if (wct == null) {
+                return false;
+            }
             Method setAlways = null;
-            Method[] methods = wctClass.getMethods();
+            Method[] methods = wct.getClass().getMethods();
             for (int i = 0; i < methods.length; i++) {
                 Class<?>[] params = methods[i].getParameterTypes();
                 if ("setAlwaysOnTop".equals(methods[i].getName())
@@ -4271,19 +4847,21 @@ public final class SystemUIWindowDecorHook {
     }
 
     private static void rememberChrome(Object decor) {
-        Integer id = taskId(field(decor, "mTaskInfo"));
+        Object info = field(decor, "mTaskInfo");
+        Integer id = taskId(info);
         if (id == null) {
             return;
         }
         TaskChrome chrome = TASK_CHROME.get(id);
         if (chrome == null) {
-            chrome = new TaskChrome(id.intValue());
-            TASK_CHROME.put(id, chrome);
+            TaskChrome created = new TaskChrome(id.intValue());
+            TaskChrome prev = TASK_CHROME.putIfAbsent(id, created);
+            chrome = prev != null ? prev : created;
         }
         chrome.host = decor;
-        Object info = field(decor, "mTaskInfo");
         if (info != null) {
             chrome.info = info;
+            chrome.displayId = displayId(info, null);
         }
         Object task = field(decor, "mTaskSurface");
         if (surfaceValid(task)) {
@@ -4297,45 +4875,6 @@ public final class SystemUIWindowDecorHook {
                 refreshPinnedSurfaces();
             }
         }
-        Object container = field(decor, "mDecorationContainerSurface");
-        if (surfaceValid(container)) {
-            chrome.decor = container;
-        }
-        Object caption = field(decor, "mCaptionSurface");
-        if (surfaceValid(caption)) {
-            chrome.caption = caption;
-        }
-        Object outline = outlineSurface(decor);
-        if (surfaceValid(outline)) {
-            chrome.outline = outline;
-        }
-    }
-
-    private static Object outlineSurface(Object decor) {
-        Object outline = field(decor, "mFreeformOutline");
-        Object host = outline == null ? null : field(outline, "mFreeformOutline");
-        return host == null ? null : field(host, "windowSurface");
-    }
-
-    private static Object surfaceFor(Integer id) {
-        if (id == null) {
-            return null;
-        }
-        TaskChrome chrome = TASK_CHROME.get(id);
-        if (chrome == null) {
-            return null;
-        }
-        if (!surfaceValid(chrome.task)) {
-            if (chrome.task != null) {
-                SURFACE_TO_TASK.remove(chrome.task, chrome);
-            }
-            chrome.task = null;
-            if (PINNED_IDS.contains(id)) {
-                refreshPinnedSurfaces();
-            }
-            return null;
-        }
-        return chrome.task;
     }
 
     private static boolean surfaceValid(Object surface) {
@@ -4355,33 +4894,29 @@ public final class SystemUIWindowDecorHook {
         }
     }
 
-    private static void raisePinned(Object preferred) {
-        if (PINNED_IDS.isEmpty()) {
+    private static void raisePinned() {
+        if (!hasPinnedTasks) {
             return;
         }
-        if (preferred != null) {
-            pinOrderCover = preferred;
-        }
-        applyPinOrder(pinOrderCover);
+        applyPinOrder();
         if (pinOrderPosted) {
             return;
         }
         pinOrderPosted = true;
         try {
-            final Handler handler = new Handler(Looper.getMainLooper());
-            handler.post(new Runnable() {
+            SysUiHelpers.MAIN_HANDLER.post(new Runnable() {
                 @Override
                 public void run() {
-                    applyPinOrder(pinOrderCover);
-                    handler.postDelayed(new Runnable() {
+                    applyPinOrder();
+                    SysUiHelpers.MAIN_HANDLER.postDelayed(new Runnable() {
                         @Override
                         public void run() {
                             pinOrderPosted = false;
-                            if (!PINNED_IDS.isEmpty()) {
-                                applyPinOrder(pinOrderCover);
+                            if (hasPinnedTasks) {
+                                applyPinOrder();
                             }
                         }
-                    }, 400);
+                    }, 400L);
                 }
             });
         } catch (Throwable error) {
@@ -4389,49 +4924,95 @@ public final class SystemUIWindowDecorHook {
         }
     }
 
-    private static void applyPinOrder(Object preferred) {
-        if (PINNED_IDS.isEmpty()) {
+    private static void applyPinOrder() {
+        if (!hasPinnedTasks) {
             return;
         }
-        ArrayList<TaskChrome> pins = collectPinnedChrome();
-        if (pins.isEmpty()) {
+        PinnedSnapshot snap = pinnedSnapshot;
+        if (snap.surfaces.length == 0) {
             return;
         }
-        Object sample = pins.get(0).task;
+        Object sample = null;
+        for (int i = 0; i < snap.surfaces.length; i++) {
+            if (surfaceValid(snap.surfaces[i])) {
+                sample = snap.surfaces[i];
+                break;
+            }
+        }
+        if (sample == null) {
+            return;
+        }
+        Object txn = null;
         try {
-            Object txn = newTransaction(sample);
-            if (txn == null || !ensureApply(txn) || !orderPins(txn, pins)) {
+            txn = newTransaction(sample);
+            if (txn == null || !ensureApply(txn) || layerMethod == null) {
                 return;
             }
+            boolean stamped = false;
             PIN_STAMPING.set(Boolean.TRUE);
             try {
-                applyMethod.invoke(txn);
+                for (int i = 0; i < snap.surfaces.length; i++) {
+                    Object surf = snap.surfaces[i];
+                    if (!surfaceValid(surf)) {
+                        continue;
+                    }
+                    layerMethod.invoke(txn, surf, Integer.valueOf(snap.layers[i]));
+                    stamped = true;
+                }
+                if (stamped) {
+                    applyMethod.invoke(txn);
+                    if (!loggedPinRaise) {
+                        loggedPinRaise = true;
+                        XposedBridge.log(TAG + ": pinned windows kept above");
+                    }
+                }
             } finally {
-                PIN_STAMPING.set(Boolean.FALSE);
+                PIN_STAMPING.remove();
             }
         } catch (Throwable ignored) {
-            PIN_STAMPING.set(Boolean.FALSE);
+            PIN_STAMPING.remove();
+        } finally {
+            SysUiHelpers.closeTransaction(txn);
         }
     }
 
     private static void refreshPinnedSurfaces() {
         if (PINNED_IDS.isEmpty()) {
-            pinnedTaskSurfaces = new Object[0];
+            PINNED_TASK_LAYERS.clear();
+            pinnedSnapshot = new PinnedSnapshot(new Object[0], new int[0]);
+            hasPinnedTasks = false;
             return;
         }
         ArrayList<TaskChrome> pins = collectPinnedChrome();
-        Object[] arr = new Object[pins.size()];
-        for (int i = 0; i < pins.size(); i++) {
-            arr[i] = pins.get(i).task;
+        if (pins.isEmpty()) {
+            PINNED_TASK_LAYERS.clear();
+            pinnedSnapshot = new PinnedSnapshot(new Object[0], new int[0]);
+            hasPinnedTasks = !PINNED_IDS.isEmpty();
+            return;
         }
-        pinnedTaskSurfaces = arr;
+        Object[] surfaces = new Object[pins.size()];
+        int[] layers = new int[pins.size()];
+        PINNED_TASK_LAYERS.clear();
+        int currentDisp = Integer.MIN_VALUE;
+        int rankOnDisplay = 0;
+        for (int i = 0; i < pins.size(); i++) {
+            TaskChrome chrome = pins.get(i);
+            if (chrome.displayId != currentDisp) {
+                currentDisp = chrome.displayId;
+                rankOnDisplay = 0;
+            }
+            int layer = 1000000 + rankOnDisplay;
+            rankOnDisplay++;
+            surfaces[i] = chrome.task;
+            layers[i] = layer;
+            PINNED_TASK_LAYERS.put(Integer.valueOf(chrome.id), Integer.valueOf(layer));
+        }
+        pinnedSnapshot = new PinnedSnapshot(surfaces, layers);
+        hasPinnedTasks = true;
     }
 
     private static ArrayList<TaskChrome> collectPinnedChrome() {
-        ArrayList<Integer> ids = new ArrayList<Integer>();
-        synchronized (PINNED_IDS) {
-            ids.addAll(PINNED_IDS);
-        }
+        ArrayList<Integer> ids = new ArrayList<Integer>(PINNED_IDS);
         ArrayList<TaskChrome> pins = new ArrayList<TaskChrome>(ids.size());
         for (int i = 0; i < ids.size(); i++) {
             TaskChrome chrome = TASK_CHROME.get(ids.get(i));
@@ -4443,60 +5024,47 @@ public final class SystemUIWindowDecorHook {
             Collections.sort(pins, new Comparator<TaskChrome>() {
                 @Override
                 public int compare(TaskChrome a, TaskChrome b) {
-                    return Integer.compare(a.id, b.id);
+                    int d = Integer.compare(a.displayId, b.displayId);
+                    if (d != 0) {
+                        return d;
+                    }
+                    int f = Integer.compare(a.front, b.front);
+                    return f != 0 ? f : Integer.compare(a.id, b.id);
                 }
             });
         }
         return pins;
     }
 
-    private static void noteFront(Object taskInfo) {
+    /** Updates MRU front rank for both pinned and unpinned tasks. Returns true if the task is pinned. */
+    private static boolean noteFront(Object taskInfo) {
         Integer id = taskId(taskInfo);
-        if (id == null || PINNED_IDS.contains(id)) {
-            return;
-        }
-        TaskChrome chrome = TASK_CHROME.get(id);
-        if (chrome == null) {
-            return;
-        }
-        chrome.info = taskInfo;
-        chrome.front = ++nextFrontRank;
-    }
-
-    private static boolean orderPins(Object txn, ArrayList<TaskChrome> pins) throws Throwable {
-        if (layerMethod == null || pins.isEmpty()) {
+        if (id == null) {
             return false;
         }
-        int level = 1000000;
-        for (int i = 0; i < pins.size(); i++) {
-            layerMethod.invoke(txn, pins.get(i).task, Integer.valueOf(level));
-            level++;
+        TaskChrome chrome = TASK_CHROME.get(id);
+        if (chrome != null) {
+            chrome.info = taskInfo;
+            chrome.displayId = displayId(taskInfo, null);
+            chrome.front = NEXT_FRONT_RANK.incrementAndGet();
         }
-        if (!loggedPinRaise) {
-            loggedPinRaise = true;
-            XposedBridge.log(TAG + ": pinned windows kept above");
-        }
-        return true;
+        return PINNED_IDS.contains(id);
     }
 
     private static TaskChrome findFrontActiveChrome(int excludeTaskId, int displayId) {
         TaskChrome best = null;
-        synchronized (TASK_CHROME) {
-            for (TaskChrome c : TASK_CHROME.values()) {
-                if (c == null || c.id == excludeTaskId || c.info == null) continue;
-                if (PINNED_IDS.contains(Integer.valueOf(c.id))) continue;
-                Object cDisp = field(c.info, "displayId");
-                int cDispId = (cDisp instanceof Integer) ? ((Integer) cDisp).intValue() : 0;
-                if (cDispId != displayId) continue;
-                Object cToken = field(c.info, "token");
-                if (cToken == null) continue;
-                boolean cFocused = Boolean.TRUE.equals(field(c.info, "isFocused"));
-                if (cFocused) {
-                    return c;
-                }
-                if (best == null || c.front > best.front) {
-                    best = c;
-                }
+        for (TaskChrome c : TASK_CHROME.values()) {
+            if (c == null || c.id == excludeTaskId || c.info == null) continue;
+            if (PINNED_IDS.contains(Integer.valueOf(c.id))) continue;
+            if (c.displayId != displayId) continue;
+            Object cToken = field(c.info, "token");
+            if (cToken == null) continue;
+            boolean cFocused = Boolean.TRUE.equals(field(c.info, "isFocused"));
+            if (cFocused) {
+                return c;
+            }
+            if (best == null || c.front > best.front) {
+                best = c;
             }
         }
         return best;
@@ -4509,11 +5077,10 @@ public final class SystemUIWindowDecorHook {
             Object organizer = field(decor, "mTaskOrganizer");
             Object token = taskInfo != null ? field(taskInfo, "token") : null;
             Integer unpinnedId = taskId(taskInfo);
-            Object dispObj = taskInfo != null ? field(taskInfo, "displayId") : null;
-            int displayId = (dispObj instanceof Integer) ? ((Integer) dispObj).intValue() : 0;
+            int dispId = displayId(taskInfo, null);
             boolean isFocused = taskInfo != null && Boolean.TRUE.equals(field(taskInfo, "isFocused"));
             TaskChrome activeChrome = (!isFocused && unpinnedId != null)
-                    ? findFrontActiveChrome(unpinnedId.intValue(), displayId)
+                    ? findFrontActiveChrome(unpinnedId.intValue(), dispId)
                     : null;
             Object activeToken = (activeChrome != null && activeChrome.info != null)
                     ? field(activeChrome.info, "token")
@@ -4521,44 +5088,49 @@ public final class SystemUIWindowDecorHook {
 
             if (surfaceValid(task)) {
                 ensureRelativeLayer(task);
-                Object txn = newTransaction(task);
-                if (txn != null && layerMethod != null && ensureApply(txn)) {
-                    PIN_STAMPING.set(Boolean.TRUE);
-                    try {
-                        if (activeChrome != null && surfaceValid(activeChrome.task) && relativeLayerMethod != null) {
-                            // Visually tuck the unpinned window right behind the active window immediately.
-                            relativeLayerMethod.invoke(txn, task, activeChrome.task, Integer.valueOf(-1));
-                        } else {
-                            // Place just above normal task layers before WM natively reassigns child layers.
-                            layerMethod.invoke(txn, task, Integer.valueOf(20000));
+                Object txn = null;
+                try {
+                    txn = newTransaction(task);
+                    if (txn != null && layerMethod != null && ensureApply(txn)) {
+                        PIN_STAMPING.set(Boolean.TRUE);
+                        try {
+                            if (activeChrome != null && surfaceValid(activeChrome.task) && relativeLayerMethod != null) {
+                                // Visually tuck the unpinned window right behind the active window immediately.
+                                relativeLayerMethod.invoke(txn, task, activeChrome.task, Integer.valueOf(-1));
+                            } else {
+                                // Place just above normal task layers before WM natively reassigns child layers.
+                                layerMethod.invoke(txn, task, Integer.valueOf(20000));
+                            }
+                            applyMethod.invoke(txn);
+                        } finally {
+                            PIN_STAMPING.remove();
                         }
-                        applyMethod.invoke(txn);
-                    } finally {
-                        PIN_STAMPING.set(Boolean.FALSE);
                     }
+                } finally {
+                    SysUiHelpers.closeTransaction(txn);
                 }
             }
 
             if (organizer != null && token != null) {
-                Class<?> wctClass = Class.forName(
-                        "android.window.WindowContainerTransaction", false, decor.getClass().getClassLoader());
                 // Two separate transactions ensure WindowManagerService commits a real z-order
                 // change and natively runs assignChildLayers() for all tasks on the display.
-                Object wctDown = wctClass.getDeclaredConstructor().newInstance();
-                XposedHelpers.callMethod(wctDown, "reorder", token, false);
-                XposedHelpers.callMethod(organizer, "applyTransaction", wctDown);
+                Object wctDown = SysUiHelpers.newWct(decor.getClass().getClassLoader());
+                Object wctUp = SysUiHelpers.newWct(decor.getClass().getClassLoader());
+                if (wctDown != null && wctUp != null) {
+                    XposedHelpers.callMethod(wctDown, "reorder", token, false);
+                    XposedHelpers.callMethod(organizer, "applyTransaction", wctDown);
 
-                Object wctUp = wctClass.getDeclaredConstructor().newInstance();
-                XposedHelpers.callMethod(wctUp, "reorder", token, true);
-                if (activeToken != null) {
-                    // Keep the active window on top, placing the unpinned window right behind it.
-                    XposedHelpers.callMethod(wctUp, "reorder", activeToken, true);
+                    XposedHelpers.callMethod(wctUp, "reorder", token, true);
+                    if (activeToken != null) {
+                        // Keep the active window on top, placing the unpinned window right behind it.
+                        XposedHelpers.callMethod(wctUp, "reorder", activeToken, true);
+                    }
+                    XposedHelpers.callMethod(organizer, "applyTransaction", wctUp);
                 }
-                XposedHelpers.callMethod(organizer, "applyTransaction", wctUp);
             }
 
-            if (!PINNED_IDS.isEmpty()) {
-                raisePinned(null);
+            if (hasPinnedTasks) {
+                raisePinned();
             }
         } catch (Throwable t) {
             XposedBridge.log(TAG + ": releasePinLayer failed: " + t);
@@ -4631,13 +5203,11 @@ public final class SystemUIWindowDecorHook {
 
     private static final class TaskChrome {
         final int id;
-        Object task;
-        Object decor;
-        Object caption;
-        Object outline;
-        Object host;
-        Object info;
-        int front;
+        volatile Object task;
+        volatile Object host;
+        volatile Object info;
+        volatile int displayId;
+        volatile int front;
 
         TaskChrome(int id) {
             this.id = id;
@@ -4715,9 +5285,34 @@ public final class SystemUIWindowDecorHook {
         Paint paint = new Paint();
         paint.setAntiAlias(true);
         paint.setColor(0xFFFFFFFF);
-        paint.setStyle(pinned ? Paint.Style.FILL : Paint.Style.STROKE);
-        paint.setStrokeWidth(size * 0.09f);
-        canvas.drawCircle(size / 2f, size / 2f, size * 0.28f, paint);
+        paint.setStrokeCap(Paint.Cap.ROUND);
+        paint.setStrokeJoin(Paint.Join.ROUND);
+
+        canvas.save();
+        canvas.rotate(45f, size / 2f, size / 2f);
+        // Pushpin head + body + needle
+        Path head = new Path();
+        head.moveTo(size * 0.34f, size * 0.20f);
+        head.lineTo(size * 0.66f, size * 0.20f);
+        head.lineTo(size * 0.60f, size * 0.42f);
+        head.lineTo(size * 0.72f, size * 0.54f);
+        head.lineTo(size * 0.28f, size * 0.54f);
+        head.lineTo(size * 0.40f, size * 0.42f);
+        head.close();
+
+        if (pinned) {
+            paint.setStyle(Paint.Style.FILL);
+            canvas.drawPath(head, paint);
+        } else {
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(size * 0.065f);
+            canvas.drawPath(head, paint);
+        }
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(size * 0.075f);
+        canvas.drawLine(size * 0.50f, size * 0.54f, size * 0.50f, size * 0.84f, paint);
+        canvas.restore();
+
         if (pinned) {
             unpinIcon = bitmap;
         } else {
@@ -4732,44 +5327,51 @@ public final class SystemUIWindowDecorHook {
         if (src == null || dst == null) {
             return;
         }
-        dst.width = src.width > 0 ? src.width / 2 : src.width;
-        dst.height = src.height > 0 ? src.height / 2 : src.height;
-        try {
-            String[] margins = new String[] {"leftMargin", "topMargin", "rightMargin", "bottomMargin"};
-            for (int i = 0; i < margins.length; i++) {
-                Field source = src.getClass().getField(margins[i]);
-                Field target = dst.getClass().getField(margins[i]);
-                target.setInt(dst, source.getInt(src));
-            }
-        } catch (Throwable ignored) {}
+        dst.width = src.width;
+        dst.height = src.height;
+        int padW = src.width > 0 ? Math.max(2, Math.round(src.width * 0.22f)) : SysUiHelpers.px(to.getContext(), 6);
+        int padH = src.height > 0 ? Math.max(2, Math.round(src.height * 0.22f)) : SysUiHelpers.px(to.getContext(), 6);
+        to.setPadding(padW, padH, padW, padH);
+        if (src instanceof ViewGroup.MarginLayoutParams && dst instanceof ViewGroup.MarginLayoutParams) {
+            ViewGroup.MarginLayoutParams sm = (ViewGroup.MarginLayoutParams) src;
+            ViewGroup.MarginLayoutParams dm = (ViewGroup.MarginLayoutParams) dst;
+            dm.leftMargin = sm.leftMargin;
+            dm.topMargin = sm.topMargin;
+            dm.rightMargin = sm.rightMargin;
+            dm.bottomMargin = sm.bottomMargin;
+        }
         try {
             Field gravity = dst.getClass().getField("gravity");
             int value = gravity.getInt(dst);
             if (value < 0) {
                 value = 0;
             }
-            gravity.setInt(dst, (value & ~0x70) | 0x10);
+            gravity.setInt(dst, (value & ~0x70) | Gravity.CENTER_VERTICAL);
         } catch (Throwable ignored) {}
         to.setLayoutParams(dst);
     }
 
-    private static void copyBackground(View from, View to) {
+    private static boolean effectsOn(Context ctx) {
+        if (effectsWatching) {
+            return effectsActive;
+        }
+        Context src = ctx != null ? ctx : systemUiContext;
+        if (src == null) {
+            return false;
+        }
         try {
-            Object background = from.getClass().getMethod("getBackground").invoke(from);
-            if (background == null) {
-                return;
-            }
-            Object state = background.getClass().getMethod("getConstantState").invoke(background);
-            Object copy = background;
-            if (state != null) {
-                copy = state.getClass().getMethod("newDrawable").invoke(state);
-            }
-            Class<?> drawable = Class.forName("android.graphics.drawable.Drawable");
-            to.getClass().getMethod("setBackground", drawable).invoke(to, copy);
-        } catch (Throwable ignored) {}
+            return Settings.Global.getInt(src.getContentResolver(), EFFECTS_KEY, 0) == 1;
+        } catch (Throwable error) {
+            return false;
+        }
     }
 
     private static boolean modificationsOn(View view) {
+        return modificationsOnForDisplay(view,
+                view != null ? SysUiHelpers.getViewDisplayId(view) : Display.DEFAULT_DISPLAY);
+    }
+
+    private static boolean modificationsOnForDisplay(View view, int displayId) {
         Context context = null;
         try {
             if (view != null) {
@@ -4786,16 +5388,37 @@ public final class SystemUIWindowDecorHook {
             if (!ModConfig.isModuleEnabled(context)) {
                 return false;
             }
-            return Settings.Global.getInt(context.getContentResolver(), EFFECTS_KEY, 0) == 1;
+            if (displayId > Display.DEFAULT_DISPLAY) {
+                return true;
+            }
+            return effectsOn(context);
         } catch (Throwable error) {
             return false;
         }
     }
 
+    private static boolean hasAnyModifiedDisplay() {
+        Context ctx = systemUiContext;
+        if (ctx == null || !ModConfig.isModuleEnabled(ctx)) {
+            return false;
+        }
+        if (effectsOn(ctx)) {
+            return true;
+        }
+        for (TaskChrome chrome : TASK_CHROME.values()) {
+            if (chrome != null && chrome.displayId > Display.DEFAULT_DISPLAY) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static boolean topEdgeMaximizeOn() {
-        return collapseStatus
-                && modificationsOn(null)
-                && ModConfig.getBoolean(systemUiContext, ModConfig.KEY_TOP_EDGE_MAXIMIZE, true);
+        Context ctx = systemUiContext;
+        return ctx != null
+                && ModConfig.isModuleEnabled(ctx)
+                && hasAnyModifiedDisplay()
+                && ModConfig.getBoolean(ctx, ModConfig.KEY_TOP_EDGE_MAXIMIZE, true);
     }
 
     private static final XC_MethodHook MAXIMIZE_INSTEAD_OF_EXIT = new XC_MethodHook() {
@@ -4829,9 +5452,13 @@ public final class SystemUIWindowDecorHook {
             if (param.args.length == 0 || !(param.args[0] instanceof Context)) {
                 return;
             }
-            systemUiContext = (Context) param.args[0];
+            Context argCtx = (Context) param.args[0];
+            if (systemUiContext == null) {
+                Context appCtx = argCtx.getApplicationContext();
+                systemUiContext = appCtx != null ? appCtx : argCtx;
+            }
             watchStatusInset(systemUiContext);
-            if (collapseStatus) {
+            if (collapseStatus && SysUiHelpers.isDefaultDisplayContext(argCtx)) {
                 param.setResult(Integer.valueOf(0));
             }
         }
@@ -4852,9 +5479,10 @@ public final class SystemUIWindowDecorHook {
             }
             try {
                 Object controller = param.thisObject;
-                Field height = controller.getClass().getDeclaredField("mBarHeight");
-                height.setAccessible(true);
-                height.setInt(controller, 0);
+                Field height = cachedField(controller.getClass(), "mBarHeight");
+                if (height != null) {
+                    height.setInt(controller, 0);
+                }
                 Object state = field(controller, "mCurrentState");
                 clearFlag(state, "mForceStatusBarVisible");
                 clearFlag(state, "mOngoingProcessRequiresStatusBarVisible");
@@ -4866,41 +5494,64 @@ public final class SystemUIWindowDecorHook {
         if (target == null) {
             return;
         }
-        Class<?> type = target.getClass();
-        while (type != null) {
-            try {
-                Field found = type.getDeclaredField(name);
-                found.setAccessible(true);
-                if (!found.getBoolean(target)) {
-                    return;
-                }
-                found.setBoolean(target, false);
-                if (!loggedStatusHold) {
-                    loggedStatusHold = true;
-                    XposedBridge.log(TAG + ": kept the status bar collapsed");
-                }
-                return;
-            } catch (NoSuchFieldException missing) {
-                type = type.getSuperclass();
-            } catch (Throwable error) {
+        Field found = cachedField(target.getClass(), name);
+        if (found == null) {
+            return;
+        }
+        try {
+            if (!found.getBoolean(target)) {
                 return;
             }
-        }
+            found.setBoolean(target, false);
+            if (!loggedStatusHold) {
+                loggedStatusHold = true;
+                XposedBridge.log(TAG + ": kept the status bar collapsed");
+            }
+        } catch (Throwable ignored) {}
     }
 
     private static void watchStatusInset(final Context context) {
         if (insetWatching || context == null) {
             return;
         }
-        insetWatching = true;
-        collapseStatus = readStatusInset(context);
+        synchronized (INSET_WATCH_GUARD) {
+            if (insetWatching) {
+                return;
+            }
+            insetWatching = true;
+        }
+        final Context appCtx = context.getApplicationContext() != null
+                ? context.getApplicationContext() : context;
+        collapseStatus = readStatusInset(appCtx);
         try {
-            Uri uri = Settings.Global.getUriFor(INSET_KEY);
-            context.getContentResolver().registerContentObserver(
-                    uri, false, new ContentObserver(new Handler(Looper.getMainLooper())) {
+            effectsActive = Settings.Global.getInt(appCtx.getContentResolver(), EFFECTS_KEY, 0) == 1;
+            Uri effectsUri = Settings.Global.getUriFor(EFFECTS_KEY);
+            appCtx.getContentResolver().registerContentObserver(
+                    effectsUri, false, new ContentObserver(SysUiHelpers.MAIN_HANDLER) {
                         @Override
                         public void onChange(boolean selfChange) {
-                            boolean next = readStatusInset(context);
+                            boolean next = false;
+                            try {
+                                next = Settings.Global.getInt(appCtx.getContentResolver(), EFFECTS_KEY, 0) == 1;
+                            } catch (Throwable ignored) {}
+                            if (next == effectsActive) {
+                                return;
+                            }
+                            effectsActive = next;
+                            applyDefaultOpacityToKnown();
+                            refreshKnownCaptions();
+                            syncKeepAwakeWakeLock(appCtx);
+                        }
+                    });
+            effectsWatching = true;
+        } catch (Throwable ignored) {}
+        try {
+            Uri uri = Settings.Global.getUriFor(INSET_KEY);
+            appCtx.getContentResolver().registerContentObserver(
+                    uri, false, new ContentObserver(SysUiHelpers.MAIN_HANDLER) {
+                        @Override
+                        public void onChange(boolean selfChange) {
+                            boolean next = readStatusInset(appCtx);
                             if (next == collapseStatus) {
                                 return;
                             }
@@ -4923,17 +5574,17 @@ public final class SystemUIWindowDecorHook {
         }
         try {
             try {
-                String existing = Settings.Global.getString(context.getContentResolver(), "internaldex_shade_cmd");
+                String existing = Settings.Global.getString(appCtx.getContentResolver(), "internaldex_shade_cmd");
                 if (existing != null) {
                     lastHandledShadeCmd = existing;
                 }
             } catch (Throwable ignored) {}
             Uri shadeUri = Settings.Global.getUriFor("internaldex_shade_cmd");
-            context.getContentResolver().registerContentObserver(
-                    shadeUri, false, new ContentObserver(new Handler(Looper.getMainLooper())) {
+            appCtx.getContentResolver().registerContentObserver(
+                    shadeUri, false, new ContentObserver(SysUiHelpers.MAIN_HANDLER) {
                         @Override
                         public void onChange(boolean selfChange) {
-                            handleShadeCommand(context);
+                            handleShadeCommand(appCtx);
                         }
                     });
         } catch (Throwable error) {
@@ -4941,11 +5592,11 @@ public final class SystemUIWindowDecorHook {
         }
     }
 
-    private static String lastHandledShadeCmd = "";
-    private static int lastExpandedShadeKind = 0; // 0 = closed, 1 = notifications, 2 = quick settings
+    private static volatile String lastHandledShadeCmd = "";
+    private static volatile int lastExpandedShadeKind = 0; // 0 = closed, 1 = notifications, 2 = quick settings
 
     private static void handleShadeCommand(Context context) {
-        if (context == null) return;
+        if (context == null || !ModConfig.isModuleEnabled(context)) return;
         try {
             String cmd = Settings.Global.getString(context.getContentResolver(), "internaldex_shade_cmd");
             if (cmd == null || cmd.isEmpty() || cmd.equals(lastHandledShadeCmd)) {
@@ -4994,11 +5645,10 @@ public final class SystemUIWindowDecorHook {
         }
     }
 
-    private static Object field(Object target, String name) {
-        if (target == null || name == null) {
+    private static Field cachedField(Class<?> cls, String name) {
+        if (cls == null || name == null) {
             return null;
         }
-        Class<?> cls = target.getClass();
         ConcurrentHashMap<String, Field> classFields = FIELD_CACHE.get(cls);
         if (classFields == null) {
             classFields = new ConcurrentHashMap<String, Field>();
@@ -5026,9 +5676,17 @@ public final class SystemUIWindowDecorHook {
                 }
             }
             classFields.putIfAbsent(name, cached != null ? cached : MISSING_FIELD);
-            if (cached == null) {
-                return null;
-            }
+        }
+        return cached;
+    }
+
+    private static Object field(Object target, String name) {
+        if (target == null || name == null) {
+            return null;
+        }
+        Field cached = cachedField(target.getClass(), name);
+        if (cached == null) {
+            return null;
         }
         try {
             return cached.get(target);

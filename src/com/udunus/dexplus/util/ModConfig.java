@@ -1,7 +1,6 @@
 package com.udunus.dexplus.util;
 
 import android.content.BroadcastReceiver;
-import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -13,24 +12,26 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.Looper;
 import android.os.Process;
+import android.os.SystemClock;
 import android.util.Log;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
-
-import org.json.JSONArray;
-import org.json.JSONObject;
 
 import de.robv.android.xposed.XSharedPreferences;
 
@@ -46,14 +47,22 @@ public final class ModConfig {
     public static final String ACTION_POWER_ACTION = "com.udunus.dexplus.ACTION_POWER_ACTION";
     public static final String EXTRA_POWER_ACTION = "power_action";
     public static final String PERMISSION_RESTART_HOST = "com.udunus.dexplus.permission.RESTART_HOST";
+    public static final String PERMISSION_INTERNAL_IPC = "com.udunus.dexplus.permission.INTERNAL_IPC";
     public static final String EXTRA_RESTART_TARGET = "target";
     public static final String EXTRA_RESET = "__dexplus_reset__";
+    public static final String EFFECTS_KEY = "externaldex_effects";
+    public static final String DEXSC_EXT = ".dexsc";
+    public static final int FLAG_RECEIVER_EXPORTED = 2;
 
     // General
     public static final String KEY_MODULE_ENABLED = "module_enabled";
     public static final String KEY_FORCE_INTERNAL_DEX = "force_internal_dex";
     public static final String KEY_HIDE_PHYSICAL_KB_TOOLBAR = "hide_physical_kb_toolbar";
     public static final String KEY_ADVANCED_POWER_MENU = "advanced_power_menu";
+    public static final String KEY_POWER_MENU_HIDE_LOCKSCREEN = "power_menu_hide_lockscreen";
+    public static final String KEY_POWER_MENU_ACTIONS = "power_menu_actions";
+    public static final String DEFAULT_POWER_MENU_ACTIONS =
+            "soft_reboot,restart_systemui,recovery,download,bootloader,safemode";
 
     // Taskbar & Status Panel (Launcher)
     public static final String KEY_DEX_TASKBAR_ENABLED = "dex_taskbar_enabled";
@@ -100,6 +109,7 @@ public final class ModConfig {
         } catch (Throwable ignored) {}
         return DEFAULT_DESKTOP_FOLDER_PATH;
     }
+
     public static final String KEY_DESKTOP_NEW_FILE_TYPES = "desktop_new_file_types";
     public static final String DEFAULT_DESKTOP_NEW_FILE_TYPES =
             "[{\"ext\":\"txt\",\"label\":\"Text Document\"}]";
@@ -109,6 +119,7 @@ public final class ModConfig {
     public static final String KEY_TOP_EDGE_MAXIMIZE = "top_edge_maximize";
     public static final String KEY_HIDE_FULLSCREEN_BTN = "hide_fullscreen_btn";
     public static final String KEY_HOLD_MAXIMIZE_FULLSCREEN = "hold_maximize_fullscreen";
+    public static final String KEY_BACK_BUTTON_ENABLED = "back_button_enabled";
     public static final String KEY_PIN_BUTTON_ENABLED = "pin_button_enabled";
     public static final String KEY_HIDE_APP_CHEVRON = "hide_app_chevron";
     public static final String KEY_HEADER_MENU_CUSTOM_ENABLED = "header_menu_custom_enabled";
@@ -123,12 +134,18 @@ public final class ModConfig {
     public static final String KEY_FULLSCREEN_INSIDE = "fullscreen_inside_window";
 
     private static final Map<String, Object> DEFAULTS = createDefaults();
-    private static final Map<String, Object> CACHE = new ConcurrentHashMap<>(DEFAULTS);
+    private static volatile Map<String, Object> cache = DEFAULTS;
+    private static final Object CACHE_LOCK = new Object();
+    private static final Object XPREFS_LOCK = new Object();
     private static final List<Runnable> LISTENERS = new CopyOnWriteArrayList<>();
     private static volatile boolean receiverRegistered = false;
+    private static volatile long lastRegisterAttemptMs = 0L;
     private static volatile boolean providerLoadedOnce = false;
     private static volatile long lastReloadTime = 0L;
+    private static volatile boolean xPrefsLoadedOnce = false;
     private static XSharedPreferences xPrefs;
+    private static volatile Handler bgHandler;
+    private static volatile boolean restartRegistered = false;
 
     private ModConfig() {}
 
@@ -138,6 +155,8 @@ public final class ModConfig {
         defaults.put(KEY_FORCE_INTERNAL_DEX, false);
         defaults.put(KEY_HIDE_PHYSICAL_KB_TOOLBAR, true);
         defaults.put(KEY_ADVANCED_POWER_MENU, false);
+        defaults.put(KEY_POWER_MENU_HIDE_LOCKSCREEN, false);
+        defaults.put(KEY_POWER_MENU_ACTIONS, DEFAULT_POWER_MENU_ACTIONS);
 
         defaults.put(KEY_DEX_TASKBAR_ENABLED, true);
         defaults.put(KEY_INTERNAL_DEX_DPI_SCALE, DPI_SCALE_DEFAULT);
@@ -171,6 +190,7 @@ public final class ModConfig {
         defaults.put(KEY_TOP_EDGE_MAXIMIZE, true);
         defaults.put(KEY_HIDE_FULLSCREEN_BTN, true);
         defaults.put(KEY_HOLD_MAXIMIZE_FULLSCREEN, true);
+        defaults.put(KEY_BACK_BUTTON_ENABLED, true);
         defaults.put(KEY_PIN_BUTTON_ENABLED, true);
         defaults.put(KEY_HIDE_APP_CHEVRON, true);
         defaults.put(KEY_HEADER_MENU_CUSTOM_ENABLED, true);
@@ -185,14 +205,29 @@ public final class ModConfig {
         return Collections.unmodifiableMap(defaults);
     }
 
+    public static Map<String, Object> getDefaults() {
+        return DEFAULTS;
+    }
+
+    private static Handler getBgHandler() {
+        Handler h = bgHandler;
+        if (h != null) return h;
+        synchronized (ModConfig.class) {
+            if (bgHandler == null) {
+                HandlerThread ht = new HandlerThread("dexplus-cfg");
+                ht.start();
+                bgHandler = new Handler(ht.getLooper());
+            }
+            return bgHandler;
+        }
+    }
+
     public static SharedPreferences getLocalPrefs(Context context) {
         Context storageCtx = context;
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                Context dpCtx = context.createDeviceProtectedStorageContext();
-                if (dpCtx != null) {
-                    storageCtx = dpCtx;
-                }
+            Context dpCtx = context.createDeviceProtectedStorageContext();
+            if (dpCtx != null) {
+                storageCtx = dpCtx;
             }
         } catch (Throwable ignored) {}
         try {
@@ -210,73 +245,128 @@ public final class ModConfig {
         }
     }
 
+    public static boolean isLiveSyncActive() {
+        return receiverRegistered && providerLoadedOnce;
+    }
+
     public static void ensureInitialized(Context context) {
         if (context == null) return;
         if (!receiverRegistered) {
+            long now = SystemClock.uptimeMillis();
+            if (now - lastRegisterAttemptMs < 10_000L && lastRegisterAttemptMs != 0L) {
+                return;
+            }
+            boolean justRegistered = false;
             synchronized (ModConfig.class) {
                 if (!receiverRegistered) {
+                    lastRegisterAttemptMs = SystemClock.uptimeMillis();
                     try {
-                        final Context appCtx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+                        final Context appCtx = context.getApplicationContext() != null
+                                ? context.getApplicationContext() : context;
+                        final Handler worker = getBgHandler();
                         IntentFilter filter = new IntentFilter(ACTION_PREFS_CHANGED);
                         BroadcastReceiver receiver = new BroadcastReceiver() {
                             @Override
                             public void onReceive(Context ctx, Intent intent) {
-                                boolean changed;
-                                if (intent != null && intent.getExtras() != null) {
-                                    changed = applyBundleToCache(intent.getExtras());
-                                } else {
-                                    changed = reloadFromProviderWithDiff(ctx);
-                                }
-                                if (changed) {
-                                    notifyListeners();
+                                try {
+                                    if (intent == null) return;
+                                    boolean changed;
+                                    Bundle extras = intent.getExtras();
+                                    if (extras != null) {
+                                        changed = applyBundleToCache(extras);
+                                    } else {
+                                        changed = reloadFromProviderWithDiff(appCtx);
+                                    }
+                                    if (changed) {
+                                        notifyListeners();
+                                    }
+                                } catch (Throwable t) {
+                                    Log.w(TAG, "ACTION_PREFS_CHANGED onReceive error: " + t);
                                 }
                             }
                         };
                         if (Build.VERSION.SDK_INT >= 33) {
-                            appCtx.registerReceiver(receiver, filter, 2 /* RECEIVER_EXPORTED */);
+                            appCtx.registerReceiver(receiver, filter, PERMISSION_INTERNAL_IPC,
+                                    worker, FLAG_RECEIVER_EXPORTED);
                         } else {
-                            appCtx.registerReceiver(receiver, filter);
+                            appCtx.registerReceiver(receiver, filter, PERMISSION_INTERNAL_IPC, worker);
                         }
                         try {
                             appCtx.getContentResolver().registerContentObserver(
                                     PREFS_URI,
                                     true,
-                                    new ContentObserver(new Handler(Looper.getMainLooper())) {
+                                    new ContentObserver(worker) {
                                         @Override
                                         public void onChange(boolean selfChange) {
-                                            if (reloadFromProviderWithDiff(appCtx)) {
-                                                notifyListeners();
-                                            }
+                                            try {
+                                                if (reloadFromProviderWithDiff(appCtx)) {
+                                                    notifyListeners();
+                                                }
+                                            } catch (Throwable ignored) {}
                                         }
                                     });
                         } catch (Throwable ignored) {}
                         receiverRegistered = true;
+                        justRegistered = true;
                     } catch (Throwable t) {
                         Log.w(TAG, "Failed to register prefs receiver: " + t);
                     }
                 }
             }
-            reload(context);
+            if (justRegistered) {
+                final Context appCtx = context.getApplicationContext() != null
+                        ? context.getApplicationContext() : context;
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    // Load from XSharedPreferences immediately if available, then query PrefsProvider off main thread.
+                    reloadFromXSharedPrefs();
+                    getBgHandler().post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (reloadFromProviderWithDiff(appCtx)) {
+                                notifyListeners();
+                            }
+                        }
+                    });
+                } else {
+                    reload(appCtx);
+                }
+            }
         } else if (!providerLoadedOnce) {
-            reloadIfStale(context, 4000L);
+            long now = SystemClock.uptimeMillis();
+            if (now - lastReloadTime > 4000L) {
+                lastReloadTime = now;
+                final Context appCtx = context.getApplicationContext() != null
+                        ? context.getApplicationContext() : context;
+                getBgHandler().post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (reloadFromProviderWithDiff(appCtx)) {
+                            notifyListeners();
+                        }
+                    }
+                });
+            }
         }
     }
 
     public static void putCachedBoolean(String key, boolean value) {
-        if (key != null) {
-            CACHE.put(key, Boolean.valueOf(value));
+        if (key == null) return;
+        synchronized (CACHE_LOCK) {
+            Map<String, Object> next = new HashMap<>(cache);
+            next.put(key, Boolean.valueOf(value));
+            cache = Collections.unmodifiableMap(next);
         }
     }
 
     public static void reloadIfStale(Context context, long maxAgeMs) {
-        long now = System.currentTimeMillis();
+        long now = SystemClock.uptimeMillis();
         if (now - lastReloadTime > maxAgeMs) {
             reload(context);
         }
     }
 
     public static void reload(Context context) {
-        lastReloadTime = System.currentTimeMillis();
+        lastReloadTime = SystemClock.uptimeMillis();
         boolean loaded = false;
         if (context != null) {
             loaded = reloadFromProvider(context);
@@ -287,20 +377,21 @@ public final class ModConfig {
     }
 
     private static boolean replaceCacheWithDefaultsAnd(Map<String, Object> overrides) {
-        Map<String, Object> next = new HashMap<>(DEFAULTS);
-        if (overrides != null) {
-            for (Map.Entry<String, Object> e : overrides.entrySet()) {
-                if (e.getKey() != null && e.getValue() != null) {
-                    next.put(e.getKey(), e.getValue());
+        synchronized (CACHE_LOCK) {
+            Map<String, Object> next = new HashMap<>(DEFAULTS);
+            if (overrides != null) {
+                for (Map.Entry<String, Object> e : overrides.entrySet()) {
+                    if (e.getKey() != null && e.getValue() != null) {
+                        next.put(e.getKey(), e.getValue());
+                    }
                 }
             }
+            if (cache.equals(next)) {
+                return false;
+            }
+            cache = Collections.unmodifiableMap(next);
+            return true;
         }
-        if (CACHE.equals(next)) {
-            return false;
-        }
-        CACHE.putAll(next);
-        CACHE.keySet().retainAll(next.keySet());
-        return true;
     }
 
     private static boolean reloadFromProvider(Context context) {
@@ -342,7 +433,7 @@ public final class ModConfig {
                 }
                 outChanged[0] = replaceCacheWithDefaultsAnd(loaded);
                 providerLoadedOnce = true;
-                lastReloadTime = System.currentTimeMillis();
+                lastReloadTime = SystemClock.uptimeMillis();
                 return true;
             }
         } catch (Throwable ignored) {
@@ -355,61 +446,85 @@ public final class ModConfig {
     }
 
     private static void reloadFromXSharedPrefs() {
-        try {
-            boolean readable = false;
-            if (xPrefs == null) {
-                xPrefs = new XSharedPreferences(MODULE_PACKAGE, PREFS_NAME);
-                readable = xPrefs.makeWorldReadable();
-            } else {
-                if (xPrefs.hasFileChanged()) {
-                    xPrefs.reload();
-                }
-                readable = true;
-            }
+        synchronized (XPREFS_LOCK) {
             try {
-                Object file = xPrefs.getClass().getMethod("getFile").invoke(xPrefs);
-                if (file instanceof java.io.File) {
-                    readable = ((java.io.File) file).canRead();
+                boolean readable = false;
+                boolean shouldApply = false;
+                if (xPrefs == null) {
+                    xPrefs = new XSharedPreferences(MODULE_PACKAGE, PREFS_NAME);
+                    readable = xPrefs.makeWorldReadable();
+                    shouldApply = true;
+                } else {
+                    if (xPrefs.hasFileChanged()) {
+                        xPrefs.reload();
+                        shouldApply = true;
+                    } else if (!xPrefsLoadedOnce) {
+                        shouldApply = true;
+                    }
+                    readable = true;
                 }
-            } catch (Throwable ignored) {}
-            Map<String, ?> all = xPrefs.getAll();
-            if (readable || (all != null && !all.isEmpty())) {
-                Map<String, Object> loaded = new HashMap<>();
-                if (all != null) {
-                    for (Map.Entry<String, ?> entry : all.entrySet()) {
-                        if (entry.getKey() != null && entry.getValue() != null) {
-                            loaded.put(entry.getKey(), entry.getValue());
+                if (!shouldApply) {
+                    return;
+                }
+                try {
+                    File file = xPrefs.getFile();
+                    if (file != null) {
+                        readable = file.canRead();
+                    }
+                } catch (Throwable ignored) {}
+                Map<String, ?> all = xPrefs.getAll();
+                boolean hasEntries = all != null && !all.isEmpty();
+                // Never clobber valid provider-loaded settings with an unreadable/empty XSharedPreferences map.
+                if (hasEntries || (readable && !providerLoadedOnce)) {
+                    Map<String, Object> loaded = new HashMap<>();
+                    if (all != null) {
+                        for (Map.Entry<String, ?> entry : all.entrySet()) {
+                            if (entry.getKey() != null && entry.getValue() != null) {
+                                loaded.put(entry.getKey(), entry.getValue());
+                            }
                         }
                     }
+                    replaceCacheWithDefaultsAnd(loaded);
+                    xPrefsLoadedOnce = true;
                 }
-                replaceCacheWithDefaultsAnd(loaded);
-            }
-        } catch (Throwable ignored) {}
+            } catch (Throwable ignored) {}
+        }
     }
 
     private static boolean applyBundleToCache(Bundle bundle) {
         if (bundle == null) return false;
-        lastReloadTime = System.currentTimeMillis();
+        lastReloadTime = SystemClock.uptimeMillis();
+        // Ensure only safe primitive/String keys are unpacked.
+        try {
+            bundle.setClassLoader(ModConfig.class.getClassLoader());
+        } catch (Throwable ignored) {}
         if (bundle.getBoolean(EXTRA_RESET, false)) {
             Map<String, Object> overrides = new HashMap<>();
             for (String key : bundle.keySet()) {
                 if (EXTRA_RESET.equals(key)) continue;
                 Object v = bundle.get(key);
-                if (v != null) {
+                if (v instanceof Boolean || v instanceof Integer || v instanceof Float || v instanceof String) {
                     overrides.put(key, v);
                 }
             }
             return replaceCacheWithDefaultsAnd(overrides);
         }
-        boolean changed = false;
-        for (String key : bundle.keySet()) {
-            Object v = bundle.get(key);
-            if (v != null && !v.equals(CACHE.get(key))) {
-                CACHE.put(key, v);
-                changed = true;
+        synchronized (CACHE_LOCK) {
+            Map<String, Object> next = new HashMap<>(cache);
+            boolean changed = false;
+            for (String key : bundle.keySet()) {
+                Object v = bundle.get(key);
+                if ((v instanceof Boolean || v instanceof Integer || v instanceof Float || v instanceof String)
+                        && !v.equals(next.get(key))) {
+                    next.put(key, v);
+                    changed = true;
+                }
             }
+            if (changed) {
+                cache = Collections.unmodifiableMap(next);
+            }
+            return changed;
         }
-        return changed;
     }
 
     public static void resetToDefaults(Context context, SharedPreferences prefs) {
@@ -418,7 +533,7 @@ public final class ModConfig {
             prefs.edit().clear().commit();
             replaceCacheWithDefaultsAnd(null);
             try {
-                context.getContentResolver().delete(PREFS_URI, null, null);
+                context.getContentResolver().notifyChange(PREFS_URI, null);
             } catch (Throwable ignored) {}
             Intent intent = new Intent(ACTION_PREFS_CHANGED);
             intent.putExtra(EXTRA_RESET, true);
@@ -432,41 +547,106 @@ public final class ModConfig {
     public static void broadcastChanges(Context context, SharedPreferences prefs) {
         if (context == null || prefs == null) return;
         try {
-            ContentValues cv = new ContentValues();
             Intent intent = new Intent(ACTION_PREFS_CHANGED);
             Bundle extras = new Bundle();
+            // Always send full snapshot with EXTRA_RESET=true so keys removed via Reset
+            // buttons cleanly revert to DEFAULTS in every hooked process's CACHE.
+            extras.putBoolean(EXTRA_RESET, true);
+            Map<String, Object> snapshot = new HashMap<>();
             Map<String, ?> all = prefs.getAll();
             if (all != null) {
                 for (Map.Entry<String, ?> e : all.entrySet()) {
                     String k = e.getKey();
                     Object v = e.getValue();
+                    if (k == null || v == null) continue;
                     if (v instanceof Boolean) {
                         extras.putBoolean(k, (Boolean) v);
-                        cv.put(k, (Boolean) v);
-                        CACHE.put(k, v);
+                        snapshot.put(k, v);
                     } else if (v instanceof Integer) {
                         extras.putInt(k, (Integer) v);
-                        cv.put(k, (Integer) v);
-                        CACHE.put(k, v);
+                        snapshot.put(k, v);
                     } else if (v instanceof Float) {
                         extras.putFloat(k, (Float) v);
-                        cv.put(k, (Float) v);
-                        CACHE.put(k, v);
+                        snapshot.put(k, v);
                     } else if (v instanceof String) {
                         extras.putString(k, (String) v);
-                        cv.put(k, (String) v);
-                        CACHE.put(k, v);
+                        snapshot.put(k, v);
                     }
                 }
             }
+            replaceCacheWithDefaultsAnd(snapshot);
             try {
-                context.getContentResolver().update(PREFS_URI, cv, null, null);
+                context.getContentResolver().notifyChange(PREFS_URI, null);
             } catch (Throwable ignored) {}
             intent.putExtras(extras);
             intent.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
             context.sendBroadcast(intent);
         } catch (Throwable t) {
             Log.w(TAG, "broadcastChanges error: " + t);
+        }
+    }
+
+    /** Exports persisted DeX+ preferences as a formatted JSON object string. */
+    public static String exportToJson(SharedPreferences prefs) {
+        JSONObject root = new JSONObject();
+        try {
+            root.put("_dexplus_schema", 1);
+            JSONObject entries = new JSONObject();
+            Map<String, ?> all = prefs != null ? prefs.getAll() : null;
+            if (all != null) {
+                for (Map.Entry<String, ?> e : all.entrySet()) {
+                    String k = e.getKey();
+                    Object v = e.getValue();
+                    if (k == null || v == null || !DEFAULTS.containsKey(k)) continue;
+                    if (v instanceof Boolean || v instanceof Integer || v instanceof Float || v instanceof String) {
+                        entries.put(k, v);
+                    }
+                }
+            }
+            root.put("prefs", entries);
+            return root.toString(2);
+        } catch (Throwable t) {
+            return "{}";
+        }
+    }
+
+    /** Imports DeX+ preferences from a JSON string exported by exportToJson(). Returns number of keys applied, or -1 on parse failure. */
+    public static int importFromJson(Context context, SharedPreferences prefs, String rawJson) {
+        if (context == null || prefs == null || rawJson == null) return -1;
+        try {
+            JSONObject root = new JSONObject(rawJson.trim());
+            JSONObject entries = root.has("prefs") ? root.optJSONObject("prefs") : root;
+            if (entries == null) return -1;
+            SharedPreferences.Editor editor = prefs.edit().clear();
+            int count = 0;
+            Iterator<String> keys = entries.keys();
+            while (keys.hasNext()) {
+                String k = keys.next();
+                Object defVal = DEFAULTS.get(k);
+                if (defVal == null || entries.isNull(k)) continue;
+                if (defVal instanceof Boolean) {
+                    editor.putBoolean(k, entries.optBoolean(k, ((Boolean) defVal).booleanValue()));
+                    count++;
+                } else if (defVal instanceof Integer) {
+                    editor.putInt(k, entries.optInt(k, ((Integer) defVal).intValue()));
+                    count++;
+                } else if (defVal instanceof Float) {
+                    editor.putFloat(k, (float) entries.optDouble(k, ((Float) defVal).floatValue()));
+                    count++;
+                } else if (defVal instanceof String) {
+                    String s = entries.optString(k, (String) defVal);
+                    if (KEY_DESKTOP_FOLDER_PATH.equals(k) || KEY_EXTERNAL_DESKTOP_FOLDER_PATH.equals(k)) {
+                        s = normalizeDesktopFolderPath(s);
+                    }
+                    editor.putString(k, s);
+                    count++;
+                }
+            }
+            editor.commit();
+            broadcastChanges(context, prefs);
+            return count;
+        } catch (Throwable t) {
+            return -1;
         }
     }
 
@@ -480,7 +660,7 @@ public final class ModConfig {
 
     public static boolean getBoolean(Context context, String key, boolean defVal) {
         if (context != null) ensureInitialized(context);
-        Object val = CACHE.get(key);
+        Object val = cache.get(key);
         if (val instanceof Boolean) return (Boolean) val;
         if (val instanceof String) return Boolean.parseBoolean((String) val);
         return defVal;
@@ -488,7 +668,7 @@ public final class ModConfig {
 
     public static int getInt(Context context, String key, int defVal) {
         if (context != null) ensureInitialized(context);
-        Object val = CACHE.get(key);
+        Object val = cache.get(key);
         if (val instanceof Number) return ((Number) val).intValue();
         if (val instanceof String) {
             try { return Integer.parseInt((String) val); } catch (Throwable ignored) {}
@@ -498,7 +678,7 @@ public final class ModConfig {
 
     public static String getString(Context context, String key, String defVal) {
         if (context != null) ensureInitialized(context);
-        Object val = CACHE.get(key);
+        Object val = cache.get(key);
         if (val != null) {
             String s = String.valueOf(val);
             if (!s.isEmpty()) return s;
@@ -512,6 +692,19 @@ public final class ModConfig {
 
     public static boolean isAdvancedPowerMenuEnabled(Context context) {
         return getBoolean(context, KEY_ADVANCED_POWER_MENU, false);
+    }
+
+    public static boolean isPowerMenuActionEnabled(Context context, String actionId) {
+        if (actionId == null || actionId.isEmpty()) return false;
+        String raw = getString(context, KEY_POWER_MENU_ACTIONS, DEFAULT_POWER_MENU_ACTIONS);
+        if (raw == null || raw.isEmpty()) return false;
+        String[] parts = raw.split(",");
+        for (String p : parts) {
+            if (actionId.equals(p.trim())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Custom file template entry shown inside the Desktop "New" submenu. */
@@ -548,14 +741,14 @@ public final class ModConfig {
         }
     }
 
-    /** Strips leading dots, path separators, and control characters from a file extension. */
+    /** Strips leading/trailing dots, path separators, FAT-illegal chars, and control characters from a file extension. */
     public static String sanitizeExtension(String rawExt) {
         if (rawExt == null) return "";
-        String cleaned = rawExt.trim().replace("/", "").replace("\\", "").replace("\0", "");
+        String cleaned = rawExt.trim().replaceAll("[\\\\/:*?\"<>|\\x00-\\x1f]", "");
         while (cleaned.startsWith(".")) {
             cleaned = cleaned.substring(1).trim();
         }
-        if (cleaned.endsWith(".")) {
+        while (cleaned.endsWith(".")) {
             cleaned = cleaned.substring(0, cleaned.length() - 1).trim();
         }
         return cleaned;
@@ -564,7 +757,7 @@ public final class ModConfig {
     /** Sanitizes a file type label, falling back to an uppercased extension label when blank. */
     public static String sanitizeFileTypeLabel(String rawLabel, String cleanExt) {
         String label = rawLabel != null
-                ? rawLabel.trim().replace("/", " ").replace("\\", " ").replace("\0", "")
+                ? rawLabel.trim().replaceAll("[\\\\/:*?\"<>|\\x00-\\x1f]", " ").replaceAll("\\s+", " ").trim()
                 : "";
         if (label.isEmpty() && cleanExt != null && !cleanExt.isEmpty()) {
             return cleanExt.toUpperCase(Locale.ROOT) + " File";
@@ -646,6 +839,41 @@ public final class ModConfig {
         return p;
     }
 
+    /** Validates that a user-chosen desktop folder path is a safe subfolder of shared storage. */
+    public static String validateDesktopFolderPath(String rawPath) {
+        if (rawPath == null || rawPath.trim().isEmpty()) {
+            return "Folder path cannot be empty";
+        }
+        String trimmed = rawPath.trim();
+        if (trimmed.contains("\0") || trimmed.contains("..")) {
+            return "Path must not contain '..' or control characters";
+        }
+        String norm = normalizeDesktopFolderPath(trimmed);
+        if ("/".equals(norm)
+                || norm.startsWith("/system")
+                || norm.startsWith("/data")
+                || norm.startsWith("/vendor")
+                || norm.startsWith("/proc")
+                || norm.startsWith("/sys")) {
+            return "System directories cannot be used as the Desktop folder";
+        }
+        String extRoot = "/storage/emulated/0";
+        try {
+            File ext = Environment.getExternalStorageDirectory();
+            if (ext != null) {
+                extRoot = ext.getCanonicalPath();
+            }
+        } catch (Throwable ignored) {}
+        if (norm.equals(extRoot) || "/sdcard".equals(norm) || "/storage".equals(norm) || "/storage/emulated".equals(norm)) {
+            return "Choose a dedicated subfolder (e.g. " + extRoot + "/Desktop), not the storage root";
+        }
+        File target = new File(norm);
+        if (target.exists() && !target.isDirectory()) {
+            return "Path points to an existing file, not a folder";
+        }
+        return null;
+    }
+
     /** Returns true when both Internal and External Desktops are active, file-based, and share the exact same folder. */
     public static boolean isSharedFileBasedDesktopFolder(Context context) {
         if (context == null) return false;
@@ -670,31 +898,39 @@ public final class ModConfig {
         return Math.max(2, availW / Math.max(1, targetCellSize));
     }
 
-    private static boolean restartRegistered;
-
     /** Settings cannot use root. The hooked host process exits itself when asked. */
     public static void registerRestartReceiver(Context context, final String host) {
         if (context == null || host == null || restartRegistered) {
             return;
         }
-        try {
-            final Context app = context.getApplicationContext() != null
-                    ? context.getApplicationContext() : context;
-            IntentFilter filter = new IntentFilter(ACTION_RESTART_HOST);
-            BroadcastReceiver receiver = new BroadcastReceiver() {
-                @Override
-                public void onReceive(Context ctx, Intent intent) {
-                    if (intent == null || !host.equals(intent.getStringExtra(EXTRA_RESTART_TARGET))) {
-                        return;
+        synchronized (ModConfig.class) {
+            if (restartRegistered) return;
+            try {
+                final Context app = context.getApplicationContext() != null
+                        ? context.getApplicationContext() : context;
+                IntentFilter filter = new IntentFilter(ACTION_RESTART_HOST);
+                BroadcastReceiver receiver = new BroadcastReceiver() {
+                    @Override
+                    public void onReceive(Context ctx, Intent intent) {
+                        try {
+                            if (intent == null || !host.equals(intent.getStringExtra(EXTRA_RESTART_TARGET))) {
+                                return;
+                            }
+                            Process.killProcess(Process.myPid());
+                        } catch (Throwable ignored) {}
                     }
-                    Process.killProcess(Process.myPid());
+                };
+                Handler h = new Handler(Looper.getMainLooper());
+                if (Build.VERSION.SDK_INT >= 33) {
+                    app.registerReceiver(receiver, filter, PERMISSION_RESTART_HOST,
+                            h, FLAG_RECEIVER_EXPORTED);
+                } else {
+                    app.registerReceiver(receiver, filter, PERMISSION_RESTART_HOST, h);
                 }
-            };
-            app.registerReceiver(receiver, filter, PERMISSION_RESTART_HOST,
-                    new Handler(Looper.getMainLooper()), 2);
-            restartRegistered = true;
-        } catch (Throwable error) {
-            Log.w(TAG, "restart receiver: " + error);
+                restartRegistered = true;
+            } catch (Throwable error) {
+                Log.w(TAG, "restart receiver: " + error);
+            }
         }
     }
 }

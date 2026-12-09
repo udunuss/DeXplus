@@ -21,6 +21,7 @@ import android.os.Looper;
 import android.os.PatternMatcher;
 import android.os.Process;
 import android.os.SystemClock;
+import android.os.UserHandle;
 import android.provider.Settings;
 import android.view.Display;
 
@@ -34,7 +35,11 @@ import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
@@ -44,7 +49,8 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 public final class FrameworkDexHook {
     private static final int FULLSCREEN_MODE_REQUEST_ENTER = 1;
     private static final int HW_KB_USB_OR_POGO_MASK = 0x04 | 0x10 | 0x20 | 0x40;
-    private static final String DEXSC_EXT = ".dexsc";
+    private static final int DISPLAY_TYPE_VIRTUAL = 5;
+    private static final int PER_USER_RANGE = 100000;
     private static final String DEXSC_MIME_TYPE = "dexplus/shortcut";
     private static final String LEGACY_DEXSC_MIME_TYPE = "application/x-dexplus-shortcut";
     private static final long GET_RESOLVED_FILTER_FLAG = PackageManager.GET_RESOLVED_FILTER;
@@ -52,7 +58,7 @@ public final class FrameworkDexHook {
             Collections.synchronizedMap(new IdentityHashMap<Object, Long>());
     private static final long MEDIA_DEXSC_CACHE_TTL_MS = 10_000L;
     private static final int MEDIA_DEXSC_CACHE_MAX_ENTRIES = 64;
-    private static final ThreadLocal<Boolean> RESOLVING_DEXSC_URI = new ThreadLocal<>();
+    private static final ThreadLocal<Boolean> RESOLVING_DEXSC_URI = new ThreadLocal<Boolean>();
     private static final LinkedHashMap<String, CachedUriResult> MEDIA_DEXSC_CACHE =
             new LinkedHashMap<String, CachedUriResult>(MEDIA_DEXSC_CACHE_MAX_ENTRIES, 0.75f, true) {
                 @Override
@@ -66,13 +72,20 @@ public final class FrameworkDexHook {
     private static volatile boolean loggedDensityHookError;
     private static volatile boolean powerReceiverRegistered;
     private static volatile boolean displayControllerRegistered;
-    private static final String EFFECTS_KEY = "externaldex_effects";
     private static final int MIN_EFFECTIVE_DPI = 120;
     private static final int MAX_EFFECTIVE_DPI = 640;
     private static volatile int cachedInternalDpiScale = ModConfig.DPI_SCALE_DEFAULT;
     private static volatile int cachedExternalDpiScale = ModConfig.DPI_SCALE_DEFAULT;
+    private static final Set<Integer> TRACKED_EXTERNAL_DISPLAYS =
+            Collections.newSetFromMap(new ConcurrentHashMap<Integer, Boolean>());
     private static final ThreadLocal<IdentityHashMap<Object, ActiveDensitySwap>> ACTIVE_DENSITY_SWAPS =
             new ThreadLocal<IdentityHashMap<Object, ActiveDensitySwap>>();
+
+    // Cached WM reflection handles (populated lazily once).
+    private static volatile Method wmgGetServiceMethod;
+    private static volatile Method wmsBoostPriorityMethod;
+    private static volatile Method wmsResetPriorityMethod;
+    private static volatile boolean wmsPriorityMethodsLookedUp;
 
     private static final class ActiveDensitySwap {
         final Object param;
@@ -143,10 +156,8 @@ public final class FrameworkDexHook {
 
     /**
      * Video fullscreen asks the system to change the task to fullscreen windowing mode.
-     * That removes it from the desk and closes DeX. Drop that request while the task
-     * stays freeform. Do not report success: that makes the browser expand the page
-     * instead of leaving the video overlay in the window. The browser already shows
-     * that overlay itself.
+     * That removes it from the desk and closes DeX. Drop ENTER requests while the task
+     * stays freeform, and keep predicates aligned between request and execution hooks.
      */
     private static void hookVideoFullscreen(ClassLoader cl) {
         try {
@@ -196,9 +207,13 @@ public final class FrameworkDexHook {
                                     || param.args[1] == null) {
                                 return;
                             }
+                            int request = param.args[0] instanceof Integer
+                                    ? ((Integer) param.args[0]).intValue() : -1;
+                            if (request != FULLSCREEN_MODE_REQUEST_ENTER) {
+                                return;
+                            }
                             Object task = param.args[1];
-                            if (bool(task, "isDeskRootTask") || bool(task, "isDefaultDisplayDesktop")
-                                    || bool(task, "inFreeformWindowingMode")) {
+                            if (bool(task, "isDeskRootTask") || bool(task, "isDefaultDisplayDesktop")) {
                                 param.setResult(null);
                             }
                         }
@@ -243,14 +258,12 @@ public final class FrameworkDexHook {
         if (!(result instanceof Integer) || ((Integer) result).intValue() == 0 || imms == null) {
             return false;
         }
-        try {
-            ModConfig.reloadIfStale(null, 2000L);
-        } catch (Throwable ignored) {}
+        ensureHotPathConfigFresh();
         if (!ModConfig.isModuleEnabled(null)) {
             return false;
         }
-        try {
-            if (checkHwState) {
+        if (checkHwState) {
+            try {
                 Object hwKb = XposedHelpers.getObjectField(imms, "mSamsungIMMSHWKeyboard");
                 if (hwKb != null) {
                     int state = XposedHelpers.getIntField(hwKb, "keyboardState");
@@ -258,14 +271,27 @@ public final class FrameworkDexHook {
                         return false;
                     }
                 }
-            }
+            } catch (Throwable ignored) {}
+        }
+        Context ctx = null;
+        try {
             Object ctxObj = XposedHelpers.getObjectField(imms, "mContext");
-            if (!(ctxObj instanceof Context)) {
-                return false;
+            if (ctxObj instanceof Context) {
+                ctx = (Context) ctxObj;
             }
+        } catch (Throwable ignored) {}
+        if (ctx == null) {
+            return false;
+        }
+        List<?> allowList = null;
+        try {
             Object listObj = XposedHelpers.getObjectField(imms, "mKeyboardTypeMouseIdList");
-            List<?> allowList = listObj instanceof List<?> ? (List<?>) listObj : null;
-            if (InputDeviceHelper.hasOnlyMouseAlphabeticKeyboards((Context) ctxObj, allowList)) {
+            if (listObj instanceof List<?>) {
+                allowList = (List<?>) listObj;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            if (InputDeviceHelper.hasOnlyMouseAlphabeticKeyboards(ctx, allowList)) {
                 if (!loggedMouseKeyboard) {
                     loggedMouseKeyboard = true;
                     XposedBridge.log(ModConfig.TAG
@@ -277,18 +303,26 @@ public final class FrameworkDexHook {
         return false;
     }
 
+    /**
+     * Avoids disk I/O inside WMS.mGlobalLock / IMMS / PMS hot paths once live PrefsProvider
+     * + broadcast sync is active after systemReady.
+     */
+    private static void ensureHotPathConfigFresh() {
+        if (!ModConfig.isLiveSyncActive()) {
+            try {
+                ModConfig.reloadIfStale(null, 5000L);
+            } catch (Throwable ignored) {}
+        }
+    }
+
     private static boolean forceResizableEnabled() {
-        try {
-            ModConfig.reloadIfStale(null, 2000L);
-        } catch (Throwable ignored) {}
+        ensureHotPathConfigFresh();
         return ModConfig.isModuleEnabled(null)
                 && ModConfig.getBoolean(null, ModConfig.KEY_FORCE_RESIZABLE_WINDOWS, true);
     }
 
     private static boolean insideWindow() {
-        try {
-            ModConfig.reloadIfStale(null, 2000L);
-        } catch (Throwable ignored) {}
+        ensureHotPathConfigFresh();
         return ModConfig.isModuleEnabled(null)
                 && ModConfig.getBoolean(null, ModConfig.KEY_FULLSCREEN_INSIDE, true);
     }
@@ -325,18 +359,28 @@ public final class FrameworkDexHook {
         try {
             final Class<?> computerEngine = XposedHelpers.findClassIfExists(
                     "com.android.server.pm.ComputerEngine", cl);
-            if (computerEngine != null) {
-                XposedBridge.hookAllMethods(computerEngine, "queryIntentActivitiesInternal",
+            final Class<?> pmTarget = computerEngine != null
+                    ? computerEngine
+                    : XposedHelpers.findClassIfExists("com.android.server.pm.PackageManagerService", cl);
+            if (pmTarget != null) {
+                XposedBridge.hookAllMethods(pmTarget, "queryIntentActivitiesInternal",
                         new XC_MethodHook() {
                             @Override
                             protected void beforeHookedMethod(MethodHookParam param) {
                                 boolean isDexsc = maybeRewriteDexscResolution(param, 0, 1);
-                                if (isDexsc && param.args != null && param.args.length > 2
-                                        && param.args[2] instanceof Long) {
-                                    long origFlags = ((Long) param.args[2]).longValue();
-                                    DEXSC_ORIG_FLAGS.put(param, Long.valueOf(origFlags));
-                                    if ((origFlags & GET_RESOLVED_FILTER_FLAG) == 0L) {
-                                        param.args[2] = Long.valueOf(origFlags | GET_RESOLVED_FILTER_FLAG);
+                                if (isDexsc && param.args != null && param.args.length > 2) {
+                                    if (param.args[2] instanceof Long) {
+                                        long origFlags = ((Long) param.args[2]).longValue();
+                                        DEXSC_ORIG_FLAGS.put(param, Long.valueOf(origFlags));
+                                        if ((origFlags & GET_RESOLVED_FILTER_FLAG) == 0L) {
+                                            param.args[2] = Long.valueOf(origFlags | GET_RESOLVED_FILTER_FLAG);
+                                        }
+                                    } else if (param.args[2] instanceof Integer) {
+                                        int origFlags = ((Integer) param.args[2]).intValue();
+                                        DEXSC_ORIG_FLAGS.put(param, Long.valueOf(origFlags));
+                                        if ((origFlags & (int) GET_RESOLVED_FILTER_FLAG) == 0) {
+                                            param.args[2] = Integer.valueOf(origFlags | (int) GET_RESOLVED_FILTER_FLAG);
+                                        }
                                     }
                                 }
                             }
@@ -389,6 +433,12 @@ public final class FrameworkDexHook {
         if (!(param.args[intentIdx] instanceof Intent)) {
             return false;
         }
+        if (param.method instanceof Method) {
+            Class<?>[] paramTypes = ((Method) param.method).getParameterTypes();
+            if (paramTypes.length <= typeIdx || paramTypes[typeIdx] != String.class) {
+                return false;
+            }
+        }
         final Intent intent = (Intent) param.args[intentIdx];
         if (intent.getComponent() != null || !Intent.ACTION_VIEW.equals(intent.getAction())) {
             return false;
@@ -419,7 +469,6 @@ public final class FrameworkDexHook {
         }
 
         param.args[typeIdx] = DEXSC_MIME_TYPE;
-        intent.setDataAndType(data, DEXSC_MIME_TYPE);
         if (!loggedDexscIntentRewrite) {
             loggedDexscIntentRewrite = true;
             XposedBridge.log(ModConfig.TAG + ": resolved .dexsc VIEW intent to " + DEXSC_MIME_TYPE);
@@ -438,7 +487,7 @@ public final class FrameworkDexHook {
         if (list.isEmpty()) {
             return;
         }
-        List<ResolveInfo> filtered = new ArrayList<>(list.size());
+        List<ResolveInfo> filtered = new ArrayList<ResolveInfo>(list.size());
         for (int i = 0; i < list.size(); i++) {
             ResolveInfo ri = list.get(i);
             if (ri == null) {
@@ -452,7 +501,8 @@ public final class FrameworkDexHook {
             }
             filtered.add(ri);
         }
-        if (filtered.size() != list.size()) {
+        // Only apply filtering when at least one explicit handler remains (never wipe fallback viewers to []).
+        if (!filtered.isEmpty() && filtered.size() != list.size()) {
             param.setResult(filtered);
         }
     }
@@ -469,7 +519,7 @@ public final class FrameworkDexHook {
         if (paths != null) {
             while (paths.hasNext()) {
                 PatternMatcher pm = paths.next();
-                if (pm != null && endsWithIgnoreCase(pm.getPath(), DEXSC_EXT)) {
+                if (pm != null && endsWithIgnoreCase(pm.getPath(), ModConfig.DEXSC_EXT)) {
                     return true;
                 }
             }
@@ -478,9 +528,7 @@ public final class FrameworkDexHook {
     }
 
     private static boolean isDexscIntentHookEnabled() {
-        try {
-            ModConfig.reloadIfStale(null, 2000L);
-        } catch (Throwable ignored) {}
+        ensureHotPathConfigFresh();
         return ModConfig.isModuleEnabled(null);
     }
 
@@ -492,8 +540,8 @@ public final class FrameworkDexHook {
     }
 
     private static boolean isDexscPathUri(Uri data) {
-        return endsWithIgnoreCase(data.getPath(), DEXSC_EXT)
-                || endsWithIgnoreCase(data.getLastPathSegment(), DEXSC_EXT);
+        return endsWithIgnoreCase(data.getPath(), ModConfig.DEXSC_EXT)
+                || endsWithIgnoreCase(data.getLastPathSegment(), ModConfig.DEXSC_EXT);
     }
 
     private static boolean isMediaStoreFileUri(Uri data) {
@@ -511,8 +559,28 @@ public final class FrameworkDexHook {
         return isAllAsciiDigits(data.getLastPathSegment());
     }
 
+    private static boolean callerHasMediaReadPermission(Context ctx, int callingPid, int callingUid) {
+        if (callingUid == Process.SYSTEM_UID || callingUid == Process.ROOT_UID) {
+            return true;
+        }
+        try {
+            if (ctx.checkPermission("android.permission.MANAGE_EXTERNAL_STORAGE", callingPid, callingUid)
+                    == PackageManager.PERMISSION_GRANTED
+                    || ctx.checkPermission("android.permission.READ_EXTERNAL_STORAGE", callingPid, callingUid)
+                    == PackageManager.PERMISSION_GRANTED
+                    || ctx.checkPermission("android.permission.READ_MEDIA_IMAGES", callingPid, callingUid)
+                    == PackageManager.PERMISSION_GRANTED) {
+                return true;
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
     private static boolean isMediaStoreDexscUri(Uri data) {
-        final String key = data.toString();
+        final int callingUid = Binder.getCallingUid();
+        final int callingPid = Binder.getCallingPid();
+        final int userId = callingUid / PER_USER_RANGE;
+        final String key = userId + "|" + data.toString();
         final long now = SystemClock.uptimeMillis();
         synchronized (MEDIA_DEXSC_CACHE) {
             final CachedUriResult cached = MEDIA_DEXSC_CACHE.get(key);
@@ -521,8 +589,8 @@ public final class FrameworkDexHook {
             }
         }
 
-        final Context ctx = getSystemContext();
-        if (ctx == null) {
+        final Context sysCtx = getSystemContext();
+        if (sysCtx == null || !callerHasMediaReadPermission(sysCtx, callingPid, callingUid)) {
             return false;
         }
 
@@ -531,10 +599,21 @@ public final class FrameworkDexHook {
         final long token = Binder.clearCallingIdentity();
         Cursor cursor = null;
         try {
-            cursor = ctx.getContentResolver().query(
+            Context queryCtx = sysCtx;
+            if (userId > 0) {
+                try {
+                    UserHandle uh = UserHandle.getUserHandleForUid(callingUid);
+                    Context userCtx = (Context) Context.class.getMethod("createContextAsUser",
+                            UserHandle.class, int.class).invoke(sysCtx, uh, Integer.valueOf(0));
+                    if (userCtx != null) {
+                        queryCtx = userCtx;
+                    }
+                } catch (Throwable ignored) {}
+            }
+            cursor = queryCtx.getContentResolver().query(
                     data, new String[] {"_data"}, null, null, null);
             if (cursor != null && cursor.moveToFirst()) {
-                isDexsc = endsWithIgnoreCase(cursor.getString(0), DEXSC_EXT);
+                isDexsc = endsWithIgnoreCase(cursor.getString(0), ModConfig.DEXSC_EXT);
             }
         } catch (Throwable ignored) {
             return false;
@@ -568,7 +647,7 @@ public final class FrameworkDexHook {
             XposedBridge.hookAllMethods(amsClass, "systemReady", new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
-                    if (powerReceiverRegistered) {
+                    if (powerReceiverRegistered && displayControllerRegistered) {
                         return;
                     }
                     Context amsCtx = null;
@@ -611,7 +690,6 @@ public final class FrameworkDexHook {
                             return;
                         }
                         Context cfgCtx = receiverCtx != null ? receiverCtx : ctx;
-                        ModConfig.reload(cfgCtx);
                         if (!ModConfig.isModuleEnabled(cfgCtx)
                                 || !ModConfig.isAdvancedPowerMenuEnabled(cfgCtx)) {
                             return;
@@ -621,7 +699,7 @@ public final class FrameworkDexHook {
                 };
                 if (Build.VERSION.SDK_INT >= 33) {
                     ctx.registerReceiver(receiver, filter, "android.permission.DEVICE_POWER",
-                            null, 2 /* RECEIVER_EXPORTED */);
+                            null, ModConfig.FLAG_RECEIVER_EXPORTED);
                 } else {
                     ctx.registerReceiver(receiver, filter, "android.permission.DEVICE_POWER", null);
                 }
@@ -641,8 +719,11 @@ public final class FrameworkDexHook {
                     try {
                         Thread.sleep(180L);
                     } catch (InterruptedException ignored) {}
+                    // Flush dirty filesystem buffers via /system/bin/sync (bounded) before killing system_server.
                     try {
-                        android.system.Os.class.getMethod("sync").invoke(null);
+                        ProcessBuilder pb = new ProcessBuilder("/system/bin/sync");
+                        java.lang.Process p = pb.start();
+                        p.waitFor(1500L, TimeUnit.MILLISECONDS);
                     } catch (Throwable ignored) {}
                     XposedBridge.log(ModConfig.TAG + ": executing soft reboot (killing system_server)");
                     Process.killProcess(Process.myPid());
@@ -666,19 +747,25 @@ public final class FrameworkDexHook {
                 try {
                     if ("safemode".equals(action)) {
                         try {
+                            // Standard AOSP / One UI signature: rebootSafeMode(Context, boolean confirm)
                             XposedHelpers.callStaticMethod(shutdownClass, "rebootSafeMode",
-                                    new Class<?>[]{Context.class}, ctx);
-                        } catch (Throwable ignored) {
-                            XposedHelpers.callStaticMethod(shutdownClass, "reboot",
-                                    new Class<?>[]{Context.class, String.class, boolean.class},
-                                    ctx, "safemode", false);
+                                    new Class<?>[]{Context.class, boolean.class}, ctx, Boolean.FALSE);
+                        } catch (Throwable first) {
+                            try {
+                                XposedHelpers.callStaticMethod(shutdownClass, "rebootSafeMode",
+                                        new Class<?>[]{Context.class}, ctx);
+                            } catch (Throwable ignored) {
+                                XposedHelpers.callStaticMethod(shutdownClass, "reboot",
+                                        new Class<?>[]{Context.class, String.class, boolean.class},
+                                        ctx, "safemode", Boolean.FALSE);
+                            }
                         }
                     } else if ("recovery".equals(action)
                             || "download".equals(action)
                             || "bootloader".equals(action)) {
                         XposedHelpers.callStaticMethod(shutdownClass, "reboot",
                                 new Class<?>[]{Context.class, String.class, boolean.class},
-                                ctx, action, false);
+                                ctx, action, Boolean.FALSE);
                     }
                 } catch (Throwable t) {
                     XposedBridge.log(ModConfig.TAG + ": executePowerAction(" + action + ") error: " + t);
@@ -823,12 +910,24 @@ public final class FrameworkDexHook {
             }
             int type = XposedHelpers.getIntField(info, "type");
             int flags = XposedHelpers.getIntField(info, "flags");
-            // Skip private virtual displays (e.g., screen recorders / media projection)
-            // while still applying to external monitors, wireless DeX, simulated displays, and public virtual displays.
-            return type == 5 && (flags & Display.FLAG_PRIVATE) != 0;
+            return type == DISPLAY_TYPE_VIRTUAL && (flags & Display.FLAG_PRIVATE) != 0;
         } catch (Throwable ignored) {
             return false;
         }
+    }
+
+    private static boolean isPrivateVirtualDisplay(Display d) {
+        if (d == null) return true;
+        try {
+            int flags = d.getFlags();
+            if ((flags & Display.FLAG_PRIVATE) != 0) {
+                Object typeObj = d.getClass().getMethod("getType").invoke(d);
+                if (typeObj instanceof Integer && ((Integer) typeObj).intValue() == DISPLAY_TYPE_VIRTUAL) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
     }
 
     private static int clampDpiScale(int percent, int min, int max) {
@@ -852,7 +951,6 @@ public final class FrameworkDexHook {
         if (ctx == null) return;
         final long token = Binder.clearCallingIdentity();
         try {
-            ModConfig.reloadIfStale(ctx, 1000L);
             if (!ModConfig.isModuleEnabled(ctx)) {
                 cachedInternalDpiScale = ModConfig.DPI_SCALE_DEFAULT;
                 cachedExternalDpiScale = ModConfig.DPI_SCALE_DEFAULT;
@@ -861,7 +959,8 @@ public final class FrameworkDexHook {
             boolean internalDexOn = ModConfig.getBoolean(ctx, ModConfig.KEY_FORCE_INTERNAL_DEX, false);
             if (!internalDexOn) {
                 try {
-                    internalDexOn = Settings.Global.getInt(ctx.getContentResolver(), EFFECTS_KEY, 0) == 1;
+                    internalDexOn = Settings.Global.getInt(
+                            ctx.getContentResolver(), ModConfig.EFFECTS_KEY, 0) == 1;
                 } catch (Throwable ignored) {}
             }
             int intScale = clampDpiScale(
@@ -902,7 +1001,7 @@ public final class FrameworkDexHook {
                     }
                 });
                 try {
-                    Uri effectsUri = Settings.Global.getUriFor(EFFECTS_KEY);
+                    Uri effectsUri = Settings.Global.getUriFor(ModConfig.EFFECTS_KEY);
                     if (effectsUri != null) {
                         ctx.getContentResolver().registerContentObserver(
                                 effectsUri, false, new ContentObserver(mainHandler) {
@@ -914,12 +1013,30 @@ public final class FrameworkDexHook {
                     }
                 } catch (Throwable ignored) {}
 
-                DisplayManager dm = (DisplayManager) ctx.getSystemService(Context.DISPLAY_SERVICE);
+                final DisplayManager dm = (DisplayManager) ctx.getSystemService(Context.DISPLAY_SERVICE);
                 if (dm != null) {
+                    try {
+                        Display[] existing = dm.getDisplays();
+                        if (existing != null) {
+                            for (Display d : existing) {
+                                if (d != null && d.isValid() && d.getDisplayId() > Display.DEFAULT_DISPLAY
+                                        && !isPrivateVirtualDisplay(d)) {
+                                    TRACKED_EXTERNAL_DISPLAYS.add(Integer.valueOf(d.getDisplayId()));
+                                }
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+
                     dm.registerDisplayListener(new DisplayManager.DisplayListener() {
                         @Override
                         public void onDisplayAdded(final int displayId) {
                             if (displayId <= Display.DEFAULT_DISPLAY) return;
+                            try {
+                                Display d = dm.getDisplay(displayId);
+                                if (d != null && !isPrivateVirtualDisplay(d)) {
+                                    TRACKED_EXTERNAL_DISPLAYS.add(Integer.valueOf(displayId));
+                                }
+                            } catch (Throwable ignored) {}
                             mainHandler.postDelayed(new Runnable() {
                                 @Override
                                 public void run() {
@@ -932,6 +1049,9 @@ public final class FrameworkDexHook {
                         @Override
                         public void onDisplayRemoved(final int displayId) {
                             if (displayId <= Display.DEFAULT_DISPLAY) return;
+                            if (!TRACKED_EXTERNAL_DISPLAYS.remove(Integer.valueOf(displayId))) {
+                                return;
+                            }
                             mainHandler.postDelayed(new Runnable() {
                                 @Override
                                 public void run() {
@@ -976,12 +1096,25 @@ public final class FrameworkDexHook {
         }
     }
 
+    private static Object getWindowManagerService(ClassLoader cl) {
+        try {
+            Method m = wmgGetServiceMethod;
+            if (m == null) {
+                Class<?> wmgClass = Class.forName("android.view.WindowManagerGlobal", false, cl);
+                m = wmgClass.getMethod("getWindowManagerService");
+                wmgGetServiceMethod = m;
+            }
+            return m.invoke(null);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     private static void applyDisplayDpi(Context ctx, ClassLoader cl, int displayId) {
         if (ctx == null || displayId < Display.DEFAULT_DISPLAY) return;
         final long token = Binder.clearCallingIdentity();
         try {
-            Class<?> wmgClass = Class.forName("android.view.WindowManagerGlobal", false, cl);
-            Object wm = wmgClass.getMethod("getWindowManagerService").invoke(null);
+            Object wm = getWindowManagerService(cl);
             if (wm == null) return;
 
             Object globalLock = XposedHelpers.getObjectField(wm, "mGlobalLock");
@@ -995,15 +1128,20 @@ public final class FrameworkDexHook {
             int desiredDpi = 0;
             boolean reconfigured = false;
 
-            Method boostMethod = null;
-            Method resetMethod = null;
-            try {
-                boostMethod = wm.getClass().getMethod("boostPriorityForLockedSection");
-                resetMethod = wm.getClass().getMethod("resetPriorityAfterLockedSection");
-            } catch (Throwable ignored) {}
+            if (!wmsPriorityMethodsLookedUp) {
+                try {
+                    wmsBoostPriorityMethod = wm.getClass().getMethod("boostPriorityForLockedSection");
+                    wmsResetPriorityMethod = wm.getClass().getMethod("resetPriorityAfterLockedSection");
+                } catch (Throwable ignored) {}
+                wmsPriorityMethodsLookedUp = true;
+            }
 
-            if (boostMethod != null) {
-                try { boostMethod.invoke(null); } catch (Throwable ignored) {}
+            boolean boosted = false;
+            if (wmsBoostPriorityMethod != null) {
+                try {
+                    wmsBoostPriorityMethod.invoke(null);
+                    boosted = true;
+                } catch (Throwable ignored) {}
             }
             try {
                 synchronized (globalLock) {
@@ -1042,8 +1180,8 @@ public final class FrameworkDexHook {
                     reconfigured = true;
                 }
             } finally {
-                if (resetMethod != null) {
-                    try { resetMethod.invoke(null); } catch (Throwable ignored) {}
+                if (boosted && wmsResetPriorityMethod != null) {
+                    try { wmsResetPriorityMethod.invoke(null); } catch (Throwable ignored) {}
                 }
             }
 
@@ -1060,26 +1198,43 @@ public final class FrameworkDexHook {
 
     /**
      * Samsung's GraphicalWallpaperService shares one process across displays; tearing down a
-     * secondary display's engine can blank Display 0's wallpaper until reboot. Restarting the
-     * live wallpaper process via killUid lets WallpaperManagerService rebind it cleanly on Display 0.
+     * secondary display's engine can blank Display 0's wallpaper until reboot. Restarting only
+     * Samsung's non-system-UID live wallpaper process lets WallpaperManagerService rebind it cleanly.
      */
     private static void recoverLiveWallpaperAfterDisplayRemoved(Context ctx, ClassLoader cl) {
         if (ctx == null || !ModConfig.isModuleEnabled(ctx)) return;
         final long token = Binder.clearCallingIdentity();
         try {
+            int activeUserId = 0;
+            try {
+                Object curUser = ActivityManager.class.getMethod("getCurrentUser").invoke(null);
+                if (curUser instanceof Integer && ((Integer) curUser).intValue() >= 0) {
+                    activeUserId = ((Integer) curUser).intValue();
+                }
+            } catch (Throwable ignored) {}
+
             WallpaperManager wm = WallpaperManager.getInstance(ctx);
             WallpaperInfo info = wm != null ? wm.getWallpaperInfo() : null;
             if (info == null) return;
             String wpPkg = info.getPackageName();
             if (wpPkg == null || wpPkg.isEmpty()) return;
+            String lower = wpPkg.toLowerCase(Locale.ROOT);
+            if ("android".equals(lower) || "com.android.systemui".equals(lower)) {
+                return;
+            }
+            if (!lower.contains("samsung") || !lower.contains("wallpaper")) {
+                return;
+            }
             int uid = ctx.getPackageManager().getPackageUid(wpPkg, 0);
-            int appId = uid % 100000;
-            int userId = uid / 100000;
+            int appId = uid % PER_USER_RANGE;
+            if (appId < Process.FIRST_APPLICATION_UID) {
+                return;
+            }
             Object amService = Class.forName("android.app.ActivityManager", false, cl)
                     .getMethod("getService").invoke(null);
             if (amService != null) {
                 amService.getClass().getMethod("killUid", int.class, int.class, String.class)
-                        .invoke(amService, Integer.valueOf(appId), Integer.valueOf(userId),
+                        .invoke(amService, Integer.valueOf(appId), Integer.valueOf(activeUserId),
                                 "dexplus_wallpaper_recover");
                 XposedBridge.log(ModConfig.TAG + ": recovered live wallpaper (" + wpPkg
                         + ") after secondary display removal");

@@ -27,6 +27,7 @@ import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
 
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
@@ -35,7 +36,8 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
  * Adds optional Advanced Power Menu actions directly inside Samsung's GlobalActions menu
- * (Soft Reboot, Restart System UI, Recovery, Download Mode, Bootloader, and Safe Mode).
+ * (Soft Reboot, Restart System UI, Recovery, Download Mode, Bootloader, and Safe Mode),
+ * with per-action visibility toggles, lockscreen hiding, and cached icons.
  */
 public final class SystemUIPowerMenuHook {
     private static final String ACTION_PREFIX = "dexplus_";
@@ -47,17 +49,23 @@ public final class SystemUIPowerMenuHook {
     private static final String ACT_SAFEMODE = "dexplus_safemode";
 
     private static volatile boolean installed;
+    private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
+    private static final ConcurrentHashMap<String, Bitmap> ICON_CACHE =
+            new ConcurrentHashMap<String, Bitmap>();
 
     private static final class ActionSpec {
         final String id;
+        final String configKey;
         final String command;
         final String label;
         final String confirmDesc;
         final int circleColor;
         final int viewIndex;
 
-        ActionSpec(String id, String command, String label, String confirmDesc, int circleColor, int viewIndex) {
+        ActionSpec(String id, String configKey, String command, String label,
+                String confirmDesc, int circleColor, int viewIndex) {
             this.id = id;
+            this.configKey = configKey;
             this.command = command;
             this.label = label;
             this.confirmDesc = confirmDesc;
@@ -67,17 +75,17 @@ public final class SystemUIPowerMenuHook {
     }
 
     private static final ActionSpec[] ACTION_SPECS = new ActionSpec[]{
-            new ActionSpec(ACT_SOFT_REBOOT, "soft_reboot", "Soft reboot",
+            new ActionSpec(ACT_SOFT_REBOOT, "soft_reboot", "soft_reboot", "Soft reboot",
                     "Tap again to soft reboot Android.", Color.rgb(30, 136, 229), 10),
-            new ActionSpec(ACT_RESTART_SYSUI, "restart_sysui", "Restart System UI",
+            new ActionSpec(ACT_RESTART_SYSUI, "restart_systemui", "restart_sysui", "Restart System UI",
                     "Tap again to restart System UI.", Color.rgb(92, 107, 192), 11),
-            new ActionSpec(ACT_RECOVERY, "recovery", "Recovery",
+            new ActionSpec(ACT_RECOVERY, "recovery", "recovery", "Recovery",
                     "Tap again to reboot to Recovery mode.", Color.rgb(245, 124, 0), 12),
-            new ActionSpec(ACT_DOWNLOAD, "download", "Download mode",
+            new ActionSpec(ACT_DOWNLOAD, "download", "download", "Download mode",
                     "Tap again to reboot to Download mode.", Color.rgb(0, 151, 167), 13),
-            new ActionSpec(ACT_BOOTLOADER, "bootloader", "Bootloader",
+            new ActionSpec(ACT_BOOTLOADER, "bootloader", "bootloader", "Bootloader",
                     "Tap again to reboot to Bootloader.", Color.rgb(126, 87, 194), 14),
-            new ActionSpec(ACT_SAFEMODE, "safemode", "Safe mode",
+            new ActionSpec(ACT_SAFEMODE, "safemode", "safemode", "Safe mode",
                     "Tap again to reboot in Safe mode.", Color.rgb(46, 125, 50), 15),
     };
 
@@ -87,10 +95,24 @@ public final class SystemUIPowerMenuHook {
         if (installed) {
             return;
         }
-        installed = true;
+        if (lpparam != null && lpparam.processName != null && lpparam.processName.contains(":")) {
+            return;
+        }
         final ClassLoader cl = lpparam != null && lpparam.classLoader != null
                 ? lpparam.classLoader
                 : SystemUIPowerMenuHook.class.getClassLoader();
+
+        // Only mark installed once GlobalActions presenter classes exist in this ClassLoader.
+        if (XposedHelpers.findClassIfExists(
+                "com.samsung.android.globalactions.presentation.SamsungGlobalActionsPresenter", cl) == null) {
+            return;
+        }
+        synchronized (SystemUIPowerMenuHook.class) {
+            if (installed) {
+                return;
+            }
+            installed = true;
+        }
 
         hookPresenter(cl);
         hookItemView(cl);
@@ -144,6 +166,8 @@ public final class SystemUIPowerMenuHook {
                 XposedBridge.log(ModConfig.TAG + ": GlobalActionsContentItemView fields missing; custom icons disabled.");
                 return;
             }
+            @SuppressWarnings("unchecked")
+            final Enum<?> idIconEnum = Enum.valueOf((Class<? extends Enum>) resourceTypeCls, "ID_ICON");
 
             XposedBridge.hookAllMethods(itemViewCls, "setViewAttrs", new XC_MethodHook() {
                 @Override
@@ -165,8 +189,6 @@ public final class SystemUIPowerMenuHook {
 
                         Object rf = rfField.get(param.thisObject);
                         if (rf == null) return;
-                        @SuppressWarnings("unchecked")
-                        Enum<?> idIconEnum = Enum.valueOf((Class<? extends Enum>) resourceTypeCls, "ID_ICON");
                         int iconViewId = (Integer) XposedHelpers.callMethod(rf, "get", idIconEnum);
                         View rootView = (View) param.args[0];
                         View iconRaw = rootView.findViewById(iconViewId);
@@ -174,6 +196,8 @@ public final class SystemUIPowerMenuHook {
                             ImageView iconView = (ImageView) iconRaw;
                             Drawable custom = buildActionIcon(iconView.getContext(), spec);
                             if (custom != null) {
+                                iconView.setImageTintList(null);
+                                iconView.clearColorFilter();
                                 iconView.setImageDrawable(custom);
                             }
                         }
@@ -199,11 +223,15 @@ public final class SystemUIPowerMenuHook {
             if (!ModConfig.isModuleEnabled(ctx) || !ModConfig.isAdvancedPowerMenuEnabled(ctx)) {
                 return;
             }
+            if (ModConfig.getBoolean(ctx, ModConfig.KEY_POWER_MENU_HIDE_LOCKSCREEN, false)
+                    && isSecureLocked(ctx)) {
+                return;
+            }
 
             int fallbackIconResId = android.R.drawable.ic_lock_power_off;
-            Object existingList = findPresenterActionsList(presenter);
-            if (existingList instanceof List<?>) {
-                for (Object item : (List<?>) existingList) {
+            List<?> existingList = findPresenterActionsList(presenter, actionVmCls);
+            if (existingList != null) {
+                for (Object item : existingList) {
                     if (item == null) continue;
                     try {
                         Object info = XposedHelpers.callMethod(item, "getActionInfo");
@@ -228,6 +256,9 @@ public final class SystemUIPowerMenuHook {
             }
 
             for (ActionSpec spec : ACTION_SPECS) {
+                if (!ModConfig.isPowerMenuActionEnabled(ctx, spec.configKey)) {
+                    continue;
+                }
                 Object vm = createActionViewModel(
                         ctx, presenter, actionVmCls, actionInfoCls, viewTypeCenter, spec, fallbackIconResId);
                 if (vm != null) {
@@ -283,6 +314,10 @@ public final class SystemUIPowerMenuHook {
                         handleActionPress(ctx, presenter, holder[0], spec);
                         return null;
                     case "isAvailableShow":
+                        if (ModConfig.getBoolean(ctx, ModConfig.KEY_POWER_MENU_HIDE_LOCKSCREEN, false)
+                                && isSecureLocked(ctx)) {
+                            return Boolean.FALSE;
+                        }
                         return Boolean.TRUE;
                     case "showBeforeProvisioning":
                         return Boolean.FALSE;
@@ -308,9 +343,13 @@ public final class SystemUIPowerMenuHook {
                     default:
                         Class<?> rt = method.getReturnType();
                         if (rt == boolean.class) return Boolean.FALSE;
-                        if (rt == int.class) return 0;
-                        if (rt == long.class) return 0L;
-                        if (rt == float.class) return 0f;
+                        if (rt == int.class) return Integer.valueOf(0);
+                        if (rt == long.class) return Long.valueOf(0L);
+                        if (rt == float.class) return Float.valueOf(0f);
+                        if (rt == double.class) return Double.valueOf(0d);
+                        if (rt == short.class) return Short.valueOf((short) 0);
+                        if (rt == byte.class) return Byte.valueOf((byte) 0);
+                        if (rt == char.class) return Character.valueOf('\0');
                         return null;
                 }
             }
@@ -327,7 +366,7 @@ public final class SystemUIPowerMenuHook {
             final Object selfProxy,
             final ActionSpec spec) {
         try {
-            if (isSecureLocked(ctx, presenter)) {
+            if (isSecureLocked(ctx)) {
                 Toast.makeText(ctx, "Unlock device first to use " + spec.label, Toast.LENGTH_SHORT).show();
                 return;
             }
@@ -342,7 +381,7 @@ public final class SystemUIPowerMenuHook {
             } catch (Throwable ignored) {}
 
             if ("restart_sysui".equals(spec.command)) {
-                new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+                MAIN_HANDLER.postDelayed(new Runnable() {
                     @Override
                     public void run() {
                         XposedBridge.log(ModConfig.TAG + ": restarting SystemUI via Advanced Power Menu");
@@ -361,7 +400,7 @@ public final class SystemUIPowerMenuHook {
         }
     }
 
-    private static boolean isSecureLocked(Context ctx, Object presenter) {
+    private static boolean isSecureLocked(Context ctx) {
         try {
             KeyguardManager km = (KeyguardManager) ctx.getSystemService(Context.KEYGUARD_SERVICE);
             if (km != null && km.isKeyguardLocked() && km.isKeyguardSecure()) {
@@ -382,20 +421,33 @@ public final class SystemUIPowerMenuHook {
         return null;
     }
 
-    private static Object findPresenterActionsList(Object presenter) {
+    private static List<?> findPresenterActionsList(Object presenter, Class<?> actionVmCls) {
         if (presenter == null) return null;
-        for (Field f : presenter.getClass().getDeclaredFields()) {
-            if (List.class.isAssignableFrom(f.getType())) {
-                try {
-                    f.setAccessible(true);
-                    Object val = f.get(presenter);
-                    if (val instanceof List<?>) {
-                        return val;
-                    }
-                } catch (Throwable ignored) {}
+        List<?> fallback = null;
+        Class<?> cur = presenter.getClass();
+        while (cur != null && cur != Object.class) {
+            for (Field f : cur.getDeclaredFields()) {
+                if (List.class.isAssignableFrom(f.getType())) {
+                    try {
+                        f.setAccessible(true);
+                        Object val = f.get(presenter);
+                        if (val instanceof List<?>) {
+                            List<?> list = (List<?>) val;
+                            if (!list.isEmpty()) {
+                                Object first = list.get(0);
+                                if (first != null && actionVmCls.isInstance(first)) {
+                                    return list;
+                                }
+                            } else if (fallback == null) {
+                                fallback = list;
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                }
             }
+            cur = cur.getSuperclass();
         }
-        return null;
+        return fallback;
     }
 
     private static Field findFieldByType(Class<?> owner, Class<?> fieldType) {
@@ -426,6 +478,11 @@ public final class SystemUIPowerMenuHook {
             Resources res = ctx != null ? ctx.getResources() : Resources.getSystem();
             float density = res != null ? res.getDisplayMetrics().density : 2f;
             int sizePx = Math.max(72, Math.round(72f * density));
+            String cacheKey = spec.id + "@" + sizePx;
+            Bitmap cached = ICON_CACHE.get(cacheKey);
+            if (cached != null && !cached.isRecycled()) {
+                return new BitmapDrawable(res, cached);
+            }
 
             Bitmap bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888);
             Canvas c = new Canvas(bmp);
@@ -449,7 +506,7 @@ public final class SystemUIPowerMenuHook {
             fill.setColor(Color.WHITE);
             fill.setStyle(Paint.Style.FILL);
 
-            float g = r * 0.48f; // half glyph radius
+            float g = r * 0.48f;
             switch (spec.id) {
                 case ACT_SOFT_REBOOT:
                     drawRefreshArcGlyph(c, cx, cy, g, stroke, fill, true);
@@ -461,7 +518,7 @@ public final class SystemUIPowerMenuHook {
                     drawWrenchGlyph(c, cx, cy, g, stroke, fill);
                     break;
                 case ACT_DOWNLOAD:
-                    drawDownloadGlyph(c, cx, cy, g, stroke, fill);
+                    drawDownloadGlyph(c, cx, cy, g, stroke);
                     break;
                 case ACT_BOOTLOADER:
                     drawTerminalGlyph(c, cx, cy, g, stroke);
@@ -473,6 +530,10 @@ public final class SystemUIPowerMenuHook {
                     drawRefreshArcGlyph(c, cx, cy, g, stroke, fill, false);
                     break;
             }
+            if (ICON_CACHE.size() > 24) {
+                ICON_CACHE.clear();
+            }
+            ICON_CACHE.put(cacheKey, bmp);
             return new BitmapDrawable(res, bmp);
         } catch (Throwable ignored) {
             return null;
@@ -483,7 +544,6 @@ public final class SystemUIPowerMenuHook {
             Canvas c, float cx, float cy, float g, Paint stroke, Paint fill, boolean withBolt) {
         RectF oval = new RectF(cx - g, cy - g, cx + g, cy + g);
         c.drawArc(oval, -50f, 290f, false, stroke);
-        // Arrowhead at ~ -50 deg
         double rad = Math.toRadians(-50.0);
         float ax = cx + (float) (g * Math.cos(rad));
         float ay = cy + (float) (g * Math.sin(rad));
@@ -511,7 +571,6 @@ public final class SystemUIPowerMenuHook {
         RectF box = new RectF(cx - g * 0.85f, cy - g * 0.75f, cx + g * 0.85f, cy + g * 0.75f);
         float rad = g * 0.22f;
         c.drawRoundRect(box, rad, rad, stroke);
-        // Top status bar divider & center dot/arrows
         c.drawLine(box.left + g * 0.1f, box.top + g * 0.42f, box.right - g * 0.1f, box.top + g * 0.42f, stroke);
         RectF inner = new RectF(cx - g * 0.32f, cy - g * 0.06f, cx + g * 0.32f, cy + g * 0.52f);
         c.drawArc(inner, -30f, 250f, false, stroke);
@@ -523,7 +582,7 @@ public final class SystemUIPowerMenuHook {
         c.drawCircle(cx - g * 0.62f, cy + g * 0.62f, g * 0.14f, fill);
     }
 
-    private static void drawDownloadGlyph(Canvas c, float cx, float cy, float g, Paint stroke, Paint fill) {
+    private static void drawDownloadGlyph(Canvas c, float cx, float cy, float g, Paint stroke) {
         c.drawLine(cx, cy - g * 0.8f, cx, cy + g * 0.35f, stroke);
         Path arrow = new Path();
         arrow.moveTo(cx - g * 0.45f, cy + g * 0.02f);

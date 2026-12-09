@@ -2,20 +2,27 @@ package com.udunus.dexplus.ui;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
-import android.graphics.Canvas;
 import android.graphics.Color;
-import android.graphics.Paint;
-import android.graphics.RectF;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.hardware.display.DisplayManager;
+import android.net.Uri;
 import android.os.Bundle;
+import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.DocumentsContract;
+import android.provider.Settings;
 import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import android.view.Display;
@@ -37,26 +44,58 @@ import android.widget.Toast;
 
 import com.udunus.dexplus.util.ModConfig;
 
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 
 public class SettingsActivity extends Activity {
     private static final String STATE_SELECTED_TAB = "selected_tab_index";
-
-    private static final int ICON_OVERVIEW = 0;
-    private static final int ICON_WINDOWS = 1;
-    private static final int ICON_INT_TASKBAR = 2;
-    private static final int ICON_INT_DESKTOP = 3;
-    private static final int ICON_INT_DPI = 4;
-    private static final int ICON_EXT_TASKBAR = 5;
-    private static final int ICON_EXT_DESKTOP = 6;
-    private static final int ICON_EXT_DPI = 7;
+    private static final int REQ_EXPORT_JSON = 1001;
+    private static final int REQ_IMPORT_JSON = 1002;
+    private static final int REQ_PICK_FOLDER_INT = 1003;
+    private static final int REQ_PICK_FOLDER_EXT = 1004;
+    private static final long SEEKBAR_DEBOUNCE_MS = 300L;
+    private static final int MAX_IMPORT_JSON_BYTES = 256 * 1024;
+    private static final String POWER_ACTIONS_NONE_SENTINEL = "none";
 
     private static final int COLOR_OVERVIEW = Color.rgb(59, 130, 246);   // Blue
     private static final int COLOR_SHARED = Color.rgb(139, 92, 246);     // Violet
     private static final int COLOR_INTERNAL = Color.rgb(16, 185, 129);   // Emerald
     private static final int COLOR_EXTERNAL = Color.rgb(245, 158, 11);   // Amber
+
+    private static final String[] POWER_ACTION_IDS = new String[]{
+            "soft_reboot",
+            "restart_systemui",
+            "recovery",
+            "download",
+            "bootloader",
+            "safemode"
+    };
+    private static final String[] POWER_ACTION_LABELS = new String[]{
+            "Soft Reboot",
+            "Restart System UI",
+            "Recovery",
+            "Download Mode",
+            "Bootloader",
+            "Safe Mode"
+    };
+
+    private static final String[][] DESKTOP_COPY_BOOL_KEYS = new String[][]{
+            {ModConfig.KEY_DESKTOP_FREEFORM_LAUNCH, ModConfig.KEY_EXTERNAL_DESKTOP_FREEFORM_LAUNCH, "1"},
+            {ModConfig.KEY_DESKTOP_FREE_PLACEMENT, ModConfig.KEY_EXTERNAL_DESKTOP_FREE_PLACEMENT, "1"},
+            {ModConfig.KEY_DESKTOP_DOUBLE_CLICK, ModConfig.KEY_EXTERNAL_DESKTOP_DOUBLE_CLICK, "1"},
+            {ModConfig.KEY_DESKTOP_FILE_BASED, ModConfig.KEY_EXTERNAL_DESKTOP_FILE_BASED, "0"}
+    };
 
     private static final class NavEntry {
         final String group;
@@ -83,60 +122,69 @@ public class SettingsActivity extends Activity {
                     "Status, displays, keyboard, power menu & quick actions",
                     "SYSTEM",
                     COLOR_OVERVIEW,
-                    ICON_OVERVIEW),
+                    SettingsNavIconView.ICON_OVERVIEW),
             new NavEntry(
                     "SHARED",
                     "Window Controls",
                     "Title bar buttons, pinning, fullscreen, corners & window menu",
                     "SHARED · ALL DISPLAYS",
                     COLOR_SHARED,
-                    ICON_WINDOWS),
+                    SettingsNavIconView.ICON_WINDOWS),
             new NavEntry(
                     "INTERNAL DEX",
                     "Taskbar & Panels",
                     "Built-in display taskbar, panels, search button & scaling",
                     "BUILT-IN DISPLAY",
                     COLOR_INTERNAL,
-                    ICON_INT_TASKBAR),
+                    SettingsNavIconView.ICON_INT_TASKBAR),
             new NavEntry(
                     "INTERNAL DEX",
                     "Desktop",
                     "Built-in icons, grid placement, file-based folder & shortcuts",
                     "BUILT-IN DISPLAY",
                     COLOR_INTERNAL,
-                    ICON_INT_DESKTOP),
+                    SettingsNavIconView.ICON_INT_DESKTOP),
             new NavEntry(
                     "INTERNAL DEX",
                     "Display & DPI",
                     "Built-in display density multiplier for apps, windows & UI",
                     "BUILT-IN DISPLAY",
                     COLOR_INTERNAL,
-                    ICON_INT_DPI),
+                    SettingsNavIconView.ICON_INT_DPI),
             new NavEntry(
                     "EXTERNAL DEX",
                     "External Taskbar",
                     "Connected monitor taskbar scaling, height & search button",
                     "EXTERNAL DISPLAYS",
                     COLOR_EXTERNAL,
-                    ICON_EXT_TASKBAR),
+                    SettingsNavIconView.ICON_EXT_TASKBAR),
             new NavEntry(
                     "EXTERNAL DEX",
                     "External Desktop",
                     "Independent DeX+ desktop workspace & icon sizing for monitors",
                     "EXTERNAL DISPLAYS",
                     COLOR_EXTERNAL,
-                    ICON_EXT_DESKTOP),
+                    SettingsNavIconView.ICON_EXT_DESKTOP),
             new NavEntry(
                     "EXTERNAL DEX",
                     "External Display & DPI",
                     "Connected monitor density multiplier for apps, windows & UI",
                     "EXTERNAL DISPLAYS",
                     COLOR_EXTERNAL,
-                    ICON_EXT_DPI)
+                    SettingsNavIconView.ICON_EXT_DPI)
     };
 
     private SharedPreferences mPrefs;
+    private DisplayManager mDisplayManager;
+    private final Handler mUiHandler = new Handler(Looper.getMainLooper());
+    private final Map<String, Runnable> mPendingSeekSaves = new HashMap<>();
+
+    private Typeface mTypefaceBold;
+    private Typeface mTypefaceMedium;
+
     private boolean mIsDark;
+    private boolean mIsCompact;
+    private int mLastDensityDpi;
 
     private int mBgColor;
     private int mSidebarColor;
@@ -145,20 +193,37 @@ public class SettingsActivity extends Activity {
     private int mSurfaceElevated;
     private int mTextPrimary;
     private int mTextSecondary;
-    private int mAccentColor;
     private int mDividerColor;
-    private boolean mIsCompact;
+    private int mRippleColor;
 
     private int mSelectedTab = 0;
+    private boolean mSuppressPrefCallbacks = false;
+
     private final List<LinearLayout> mTabButtons = new ArrayList<>();
     private final List<TextView> mTabTitles = new ArrayList<>();
-    private final List<NavIconView> mTabIcons = new ArrayList<>();
+    private final List<SettingsNavIconView> mTabIcons = new ArrayList<>();
     private final List<View> mTabIndicators = new ArrayList<>();
     private final List<View> mTabPages = new ArrayList<>();
     private ScrollView mContentScroll;
     private TextView mPageHeaderTitle;
     private TextView mPageHeaderSubtitle;
     private TextView mPageScopeBadge;
+
+    // Dynamic Overview & Diagnostics views
+    private TextView mHeroDisplaySummaryTv;
+    private TextView mDiagHookStatusTv;
+    private TextView mDiagDexStatusTv;
+    private LinearLayout mDiagDisplayList;
+    private TextView mPowerActionsSummaryTv;
+
+    // Dependent row groups for parent-toggle dimming
+    private final List<View> mPowerMenuDependents = new ArrayList<>();
+    private final List<View> mHeaderMenuDependents = new ArrayList<>();
+    private final List<View> mInternalTaskbarDependents = new ArrayList<>();
+    private final List<View> mInternalFileBasedDependents = new ArrayList<>();
+    private final List<View> mExternalDesktopDependents = new ArrayList<>();
+    private final List<View> mExternalFileBasedDependents = new ArrayList<>();
+    private final List<Runnable> mPrefSyncUpdaters = new ArrayList<>();
 
     private static final class SeekBarRowHandle {
         final LinearLayout container;
@@ -184,7 +249,6 @@ public class SettingsActivity extends Activity {
             seekBar.setEnabled(!disabled);
             if (resetChip != null) {
                 resetChip.setEnabled(!disabled);
-                resetChip.setClickable(!disabled);
                 resetChip.setAlpha(disabled ? 0.35f : 1.0f);
             }
             container.setAlpha(disabled ? 0.48f : 1.0f);
@@ -192,8 +256,70 @@ public class SettingsActivity extends Activity {
         }
     }
 
+    private static final class FolderPathHandle {
+        final String key;
+        final String defaultPath;
+        final TextView pathTv;
+        final TextView statusTv;
+        final Button grantBtn;
+
+        FolderPathHandle(String key, String defaultPath, TextView pathTv, TextView statusTv, Button grantBtn) {
+            this.key = key;
+            this.defaultPath = defaultPath;
+            this.pathTv = pathTv;
+            this.statusTv = statusTv;
+            this.grantBtn = grantBtn;
+        }
+    }
+
     private SeekBarRowHandle mInternalIconScaleRow;
     private SeekBarRowHandle mExternalIconScaleRow;
+    private FolderPathHandle mInternalFolderHandle;
+    private FolderPathHandle mExternalFolderHandle;
+
+    private final Runnable mCoalescedDisplayRefresh = new Runnable() {
+        @Override
+        public void run() {
+            if (isFinishing() || isDestroyed()) return;
+            refreshHeroAndDiagnostics();
+            refreshSharedDesktopIconSyncState();
+        }
+    };
+
+    private final Runnable mCoalescedPrefsRefresh = new Runnable() {
+        @Override
+        public void run() {
+            if (isFinishing() || isDestroyed()) return;
+            syncControlsFromPrefs();
+            refreshAllDynamicStates();
+        }
+    };
+
+    private final DisplayManager.DisplayListener mDisplayListener = new DisplayManager.DisplayListener() {
+        @Override
+        public void onDisplayAdded(int displayId) {
+            scheduleDisplayRefresh();
+        }
+
+        @Override
+        public void onDisplayRemoved(int displayId) {
+            scheduleDisplayRefresh();
+        }
+
+        @Override
+        public void onDisplayChanged(int displayId) {
+            scheduleDisplayRefresh();
+        }
+    };
+
+    private final SharedPreferences.OnSharedPreferenceChangeListener mPrefsListener =
+            new SharedPreferences.OnSharedPreferenceChangeListener() {
+                @Override
+                public void onSharedPreferenceChanged(SharedPreferences sp, String key) {
+                    mUiHandler.removeCallbacks(mCoalescedPrefsRefresh);
+                    mUiHandler.post(mCoalescedPrefsRefresh);
+                }
+            };
 
     // Hooked by MainHook to return true when active in LSPosed
     public static boolean isModuleActive() {
@@ -209,9 +335,111 @@ public class SettingsActivity extends Activity {
             mSelectedTab = savedInstanceState.getInt(STATE_SELECTED_TAB, 0);
         }
 
+        mTypefaceBold = Typeface.create("sans-serif-medium", Typeface.BOLD);
+        mTypefaceMedium = Typeface.create("sans-serif-medium", Typeface.NORMAL);
         mPrefs = ModConfig.getLocalPrefs(this);
-        int uiMode = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
-        mIsDark = uiMode == Configuration.UI_MODE_NIGHT_YES;
+        mDisplayManager = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+
+        rebuildUi();
+
+        if (mDisplayManager != null) {
+            try {
+                mDisplayManager.registerDisplayListener(mDisplayListener, mUiHandler);
+            } catch (Throwable ignored) {}
+        }
+        try {
+            mPrefs.registerOnSharedPreferenceChangeListener(mPrefsListener);
+        } catch (Throwable ignored) {}
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        refreshAllDynamicStates();
+    }
+
+    @Override
+    protected void onPause() {
+        flushPendingSeekSaves();
+        super.onPause();
+    }
+
+    @Override
+    protected void onDestroy() {
+        flushPendingSeekSaves();
+        mUiHandler.removeCallbacksAndMessages(null);
+        if (mDisplayManager != null) {
+            try {
+                mDisplayManager.unregisterDisplayListener(mDisplayListener);
+            } catch (Throwable ignored) {}
+        }
+        if (mPrefs != null) {
+            try {
+                mPrefs.unregisterOnSharedPreferenceChangeListener(mPrefsListener);
+            } catch (Throwable ignored) {}
+        }
+        super.onDestroy();
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        boolean nextDark = (newConfig.uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+        boolean nextCompact = newConfig.screenWidthDp < 620;
+        int nextDensityDpi = newConfig.densityDpi;
+        if (nextDark != mIsDark || nextCompact != mIsCompact || nextDensityDpi != mLastDensityDpi) {
+            flushPendingSeekSaves();
+            rebuildUi();
+        } else {
+            scheduleDisplayRefresh();
+        }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putInt(STATE_SELECTED_TAB, mSelectedTab);
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (resultCode != RESULT_OK || data == null) return;
+        Uri uri = data.getData();
+        if (uri == null) return;
+
+        if (requestCode == REQ_EXPORT_JSON) {
+            handleExportJsonToUri(uri);
+        } else if (requestCode == REQ_IMPORT_JSON) {
+            handleImportJsonFromUri(uri);
+        } else if (requestCode == REQ_PICK_FOLDER_INT || requestCode == REQ_PICK_FOLDER_EXT) {
+            boolean external = (requestCode == REQ_PICK_FOLDER_EXT);
+            handlePickedFolderTreeUri(uri, external);
+        }
+    }
+
+    private void scheduleDisplayRefresh() {
+        mUiHandler.removeCallbacks(mCoalescedDisplayRefresh);
+        mUiHandler.postDelayed(mCoalescedDisplayRefresh, 80L);
+    }
+
+    private void flushPendingSeekSaves() {
+        if (mPendingSeekSaves.isEmpty()) return;
+        List<Runnable> pending = new ArrayList<>(mPendingSeekSaves.values());
+        mPendingSeekSaves.clear();
+        for (Runnable r : pending) {
+            mUiHandler.removeCallbacks(r);
+            try {
+                r.run();
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private void rebuildUi() {
+        Configuration cfg = getResources().getConfiguration();
+        mIsDark = (cfg.uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+        mIsCompact = cfg.screenWidthDp < 620;
+        mLastDensityDpi = cfg.densityDpi;
 
         mBgColor = mIsDark ? Color.rgb(11, 16, 26) : Color.rgb(243, 246, 250);
         mSidebarColor = mIsDark ? Color.rgb(15, 22, 35) : Color.rgb(235, 240, 247);
@@ -220,10 +448,31 @@ public class SettingsActivity extends Activity {
         mSurfaceElevated = mIsDark ? Color.rgb(31, 43, 64) : Color.rgb(226, 232, 240);
         mTextPrimary = mIsDark ? Color.rgb(244, 247, 252) : Color.rgb(15, 23, 42);
         mTextSecondary = mIsDark ? Color.rgb(148, 163, 184) : Color.rgb(100, 116, 139);
-        mAccentColor = COLOR_OVERVIEW;
         mDividerColor = mIsDark ? Color.argb(24, 255, 255, 255) : Color.argb(20, 15, 23, 42);
+        mRippleColor = mIsDark ? Color.argb(38, 255, 255, 255) : Color.argb(26, 15, 23, 42);
 
-        mIsCompact = getResources().getConfiguration().screenWidthDp < 620;
+        mTabButtons.clear();
+        mTabTitles.clear();
+        mTabIcons.clear();
+        mTabIndicators.clear();
+        mTabPages.clear();
+        mPowerMenuDependents.clear();
+        mHeaderMenuDependents.clear();
+        mInternalTaskbarDependents.clear();
+        mInternalFileBasedDependents.clear();
+        mExternalDesktopDependents.clear();
+        mExternalFileBasedDependents.clear();
+        mPrefSyncUpdaters.clear();
+        mInternalIconScaleRow = null;
+        mExternalIconScaleRow = null;
+        mInternalFolderHandle = null;
+        mExternalFolderHandle = null;
+        mHeroDisplaySummaryTv = null;
+        mDiagHookStatusTv = null;
+        mDiagDexStatusTv = null;
+        mDiagDisplayList = null;
+        mPowerActionsSummaryTv = null;
+
         boolean compact = mIsCompact;
 
         LinearLayout rootSplit = new LinearLayout(this);
@@ -252,7 +501,6 @@ public class SettingsActivity extends Activity {
         rightPane.setOrientation(LinearLayout.VERTICAL);
         rightPane.setBackgroundColor(mBgColor);
 
-        // Page header bar
         LinearLayout pageHeader = new LinearLayout(this);
         pageHeader.setOrientation(LinearLayout.VERTICAL);
         int hPad = dp(compact ? 18 : 30);
@@ -264,14 +512,14 @@ public class SettingsActivity extends Activity {
 
         mPageHeaderTitle = new TextView(this);
         mPageHeaderTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 19f : 23f);
-        mPageHeaderTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        mPageHeaderTitle.setTypeface(mTypefaceBold);
         mPageHeaderTitle.setTextColor(mTextPrimary);
         titleRow.addView(mPageHeaderTitle, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         mPageScopeBadge = new TextView(this);
         mPageScopeBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-        mPageScopeBadge.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        mPageScopeBadge.setTypeface(mTypefaceBold);
         mPageScopeBadge.setPadding(dp(10), dp(4), dp(10), dp(4));
         mPageScopeBadge.setSingleLine(true);
         LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(
@@ -303,15 +551,14 @@ public class SettingsActivity extends Activity {
         FrameLayout pageContainer = new FrameLayout(this);
         pageContainer.setPadding(hPad, dp(compact ? 14 : 20), hPad, dp(32));
 
-        mTabPages.clear();
         mTabPages.add(buildOverviewPage());
         mTabPages.add(buildWindowControlsPage());
-        mTabPages.add(buildInternalTaskbarPage());
-        mTabPages.add(buildInternalDesktopPage());
-        mTabPages.add(buildInternalDpiPage());
-        mTabPages.add(buildExternalTaskbarPage());
-        mTabPages.add(buildExternalDesktopPage());
-        mTabPages.add(buildExternalDpiPage());
+        mTabPages.add(buildTaskbarPage(false));
+        mTabPages.add(buildDesktopInstancePage(false));
+        mTabPages.add(buildDpiPage(false));
+        mTabPages.add(buildTaskbarPage(true));
+        mTabPages.add(buildDesktopInstancePage(true));
+        mTabPages.add(buildDpiPage(true));
 
         for (int i = 0; i < mTabPages.size(); i++) {
             View page = mTabPages.get(i);
@@ -330,21 +577,86 @@ public class SettingsActivity extends Activity {
                 : new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
 
         selectTab(mSelectedTab);
-        refreshSharedDesktopIconSyncState();
+        refreshAllDynamicStates();
         setContentView(rootSplit);
     }
 
-    @Override
-    protected void onSaveInstanceState(Bundle outState) {
-        super.onSaveInstanceState(outState);
-        outState.putInt(STATE_SELECTED_TAB, mSelectedTab);
+    private void syncControlsFromPrefs() {
+        mSuppressPrefCallbacks = true;
+        try {
+            for (Runnable updater : mPrefSyncUpdaters) {
+                try {
+                    updater.run();
+                } catch (Throwable ignored) {}
+            }
+        } finally {
+            mSuppressPrefCallbacks = false;
+        }
+    }
+
+    private void refreshAllDynamicStates() {
+        refreshHeroAndDiagnostics();
+        refreshPowerMenuSummary();
+        refreshFolderStatus(mInternalFolderHandle);
+        refreshFolderStatus(mExternalFolderHandle);
+        refreshDependentControls();
+    }
+
+    private void refreshDependentControls() {
+        boolean powerMenuOn = mPrefs.getBoolean(ModConfig.KEY_ADVANCED_POWER_MENU, false);
+        setGroupEnabled(mPowerMenuDependents, powerMenuOn);
+
+        boolean headerMenuOn = mPrefs.getBoolean(ModConfig.KEY_HEADER_MENU_CUSTOM_ENABLED, true);
+        setGroupEnabled(mHeaderMenuDependents, headerMenuOn);
+
+        boolean intTaskbarOn = mPrefs.getBoolean(ModConfig.KEY_DEX_TASKBAR_ENABLED, true);
+        setGroupEnabled(mInternalTaskbarDependents, intTaskbarOn);
+
+        boolean intFileBased = mPrefs.getBoolean(ModConfig.KEY_DESKTOP_FILE_BASED, false);
+        setGroupEnabled(mInternalFileBasedDependents, intFileBased);
+
+        boolean extEnabled = mPrefs.getBoolean(ModConfig.KEY_EXTERNAL_DESKTOP_ENABLED, false);
+        setGroupEnabled(mExternalDesktopDependents, extEnabled);
+
+        boolean extFileBased = extEnabled && mPrefs.getBoolean(ModConfig.KEY_EXTERNAL_DESKTOP_FILE_BASED, false);
+        for (int i = 0; i < mExternalFileBasedDependents.size(); i++) {
+            View v = mExternalFileBasedDependents.get(i);
+            if (v == null) continue;
+            // Avoid double-dimming views nested inside an already-dimmed wsCard.
+            boolean insideDisabledParent = !extEnabled && v.getParent() != null
+                    && mExternalDesktopDependents.contains(v.getParent());
+            v.setAlpha((extFileBased || insideDisabledParent) ? 1.0f : 0.44f);
+            setViewTreeEnabled(v, extFileBased);
+        }
+
+        // Apply icon scale sync override after parent-group states are settled.
+        refreshSharedDesktopIconSyncState();
+    }
+
+    private static void setGroupEnabled(List<View> views, boolean enabled) {
+        float alpha = enabled ? 1.0f : 0.44f;
+        for (int i = 0; i < views.size(); i++) {
+            View v = views.get(i);
+            if (v == null) continue;
+            v.setAlpha(alpha);
+            setViewTreeEnabled(v, enabled);
+        }
+    }
+
+    private static void setViewTreeEnabled(View v, boolean enabled) {
+        v.setEnabled(enabled);
+        if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                setViewTreeEnabled(vg.getChildAt(i), enabled);
+            }
+        }
     }
 
     private int countExternalDisplays() {
         try {
-            DisplayManager dm = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
-            if (dm == null) return 0;
-            Display[] displays = dm.getDisplays();
+            if (mDisplayManager == null) return 0;
+            Display[] displays = mDisplayManager.getDisplays();
             int ext = 0;
             if (displays != null) {
                 for (Display d : displays) {
@@ -369,6 +681,18 @@ public class SettingsActivity extends Activity {
         return "";
     }
 
+    private static int readSystemBaseDensityDpi() {
+        try {
+            Class<?> sp = Class.forName("android.os.SystemProperties");
+            Method getInt = sp.getMethod("getInt", String.class, int.class);
+            Object res = getInt.invoke(null, "ro.sf.lcd_density", 0);
+            if (res instanceof Integer && ((Integer) res) > 0) {
+                return (Integer) res;
+            }
+        } catch (Throwable ignored) {}
+        return 0;
+    }
+
     private LinearLayout buildCompactTopBar() {
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.VERTICAL);
@@ -383,7 +707,7 @@ public class SettingsActivity extends Activity {
         TextView appTitle = new TextView(this);
         appTitle.setText("DeX+");
         appTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f);
-        appTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        appTitle.setTypeface(mTypefaceBold);
         appTitle.setTextColor(mTextPrimary);
         header.addView(appTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
@@ -395,11 +719,6 @@ public class SettingsActivity extends Activity {
         LinearLayout tabRow = new LinearLayout(this);
         tabRow.setOrientation(LinearLayout.HORIZONTAL);
 
-        mTabButtons.clear();
-        mTabTitles.clear();
-        mTabIcons.clear();
-        mTabIndicators.clear();
-
         for (int i = 0; i < NAV_ENTRIES.length; i++) {
             final int index = i;
             NavEntry entry = NAV_ENTRIES[i];
@@ -409,7 +728,7 @@ public class SettingsActivity extends Activity {
             pill.setGravity(Gravity.CENTER_VERTICAL);
             pill.setPadding(dp(11), dp(8), dp(12), dp(8));
 
-            NavIconView icon = new NavIconView(this, entry.iconKind);
+            SettingsNavIconView icon = new SettingsNavIconView(this, entry.iconKind);
             LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(16), dp(16));
             iconLp.setMarginEnd(dp(6));
             pill.addView(icon, iconLp);
@@ -453,7 +772,6 @@ public class SettingsActivity extends Activity {
         sidebar.setBackgroundColor(mSidebarColor);
         sidebar.setPadding(dp(14), dp(20), dp(14), dp(16));
 
-        // Brand card header
         LinearLayout brandRow = new LinearLayout(this);
         brandRow.setOrientation(LinearLayout.HORIZONTAL);
         brandRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -469,7 +787,7 @@ public class SettingsActivity extends Activity {
         logoText.setText("D+");
         logoText.setTextColor(Color.WHITE);
         logoText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
-        logoText.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        logoText.setTypeface(mTypefaceBold);
         logoText.setGravity(Gravity.CENTER);
         logoBox.addView(logoText, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -487,7 +805,7 @@ public class SettingsActivity extends Activity {
         TextView appTitle = new TextView(this);
         appTitle.setText("DeX+");
         appTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f);
-        appTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        appTitle.setTypeface(mTypefaceBold);
         appTitle.setTextColor(mTextPrimary);
         nameLine.addView(appTitle);
 
@@ -514,16 +832,10 @@ public class SettingsActivity extends Activity {
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         sidebar.addView(brandRow);
 
-        // Grouped navigation list
         ScrollView tabScroll = new ScrollView(this);
         tabScroll.setVerticalScrollBarEnabled(false);
         LinearLayout tabList = new LinearLayout(this);
         tabList.setOrientation(LinearLayout.VERTICAL);
-
-        mTabButtons.clear();
-        mTabTitles.clear();
-        mTabIcons.clear();
-        mTabIndicators.clear();
 
         String lastGroup = null;
         for (int i = 0; i < NAV_ENTRIES.length; i++) {
@@ -535,7 +847,7 @@ public class SettingsActivity extends Activity {
                 TextView groupTv = new TextView(this);
                 groupTv.setText(entry.group);
                 groupTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-                groupTv.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+                groupTv.setTypeface(mTypefaceBold);
                 groupTv.setTextColor(mTextSecondary);
                 groupTv.setLetterSpacing(0.08f);
                 LinearLayout.LayoutParams gLp = new LinearLayout.LayoutParams(
@@ -560,7 +872,7 @@ public class SettingsActivity extends Activity {
             indLp.setMarginEnd(dp(9));
             tabItem.addView(indicator, indLp);
 
-            NavIconView icon = new NavIconView(this, entry.iconKind);
+            SettingsNavIconView icon = new SettingsNavIconView(this, entry.iconKind);
             LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(18), dp(18));
             iconLp.setMarginEnd(dp(10));
             tabItem.addView(icon, iconLp);
@@ -594,7 +906,6 @@ public class SettingsActivity extends Activity {
         sidebar.addView(tabScroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        // Footer LSPosed badge
         LinearLayout footer = new LinearLayout(this);
         footer.setOrientation(LinearLayout.HORIZONTAL);
         footer.setGravity(Gravity.CENTER_VERTICAL);
@@ -609,7 +920,7 @@ public class SettingsActivity extends Activity {
         TextView badge = new TextView(this);
         badge.setText(active ? "●  LSPosed Active" : "●  LSPosed Inactive");
         badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        badge.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        badge.setTypeface(mTypefaceBold);
         int fg = active ? Color.rgb(16, 185, 129) : Color.rgb(245, 158, 11);
         int bg = active
                 ? (mIsDark ? Color.argb(38, 16, 185, 129) : Color.argb(26, 16, 185, 129))
@@ -662,10 +973,10 @@ public class SettingsActivity extends Activity {
             } else {
                 bg.setColor(Color.TRANSPARENT);
             }
-            btn.setBackground(bg);
+            applyRippleBackground(btn, bg, mRippleColor, dp(11));
 
             TextView titleTv = mTabTitles.get(i);
-            titleTv.setTypeface(Typeface.create("sans-serif-medium", selected ? Typeface.BOLD : Typeface.NORMAL));
+            titleTv.setTypeface(selected ? mTypefaceBold : mTypefaceMedium);
             titleTv.setTextColor(selected ? item.accentColor : mTextPrimary);
 
             if (i < mTabIcons.size()) {
@@ -693,6 +1004,7 @@ public class SettingsActivity extends Activity {
         heroTop.setOrientation(LinearLayout.HORIZONTAL);
         heroTop.setGravity(Gravity.CENTER_VERTICAL);
         heroTop.setPadding(pad, pad, pad, dp(14));
+        applyRowRipple(heroTop);
 
         LinearLayout heroInfo = new LinearLayout(this);
         heroInfo.setOrientation(LinearLayout.VERTICAL);
@@ -701,21 +1013,15 @@ public class SettingsActivity extends Activity {
         heroTitle.setText("DeX+ Engine");
         heroTitle.setTextColor(mTextPrimary);
         heroTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f);
-        heroTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        heroTitle.setTypeface(mTypefaceBold);
         heroInfo.addView(heroTitle);
 
-        int extCount = countExternalDisplays();
-        String displaySummary = extCount > 0
-                ? ("Built-in Display + " + extCount + " External Display" + (extCount > 1 ? "s" : "") + " detected")
-                : "Built-in Display active · No external monitor connected";
-        TextView heroSub = new TextView(this);
-        heroSub.setText(displaySummary);
-        heroSub.setTextColor(extCount > 0 ? COLOR_EXTERNAL : mTextSecondary);
-        heroSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f);
+        mHeroDisplaySummaryTv = new TextView(this);
+        mHeroDisplaySummaryTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f);
         LinearLayout.LayoutParams hsLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         hsLp.topMargin = dp(3);
-        heroInfo.addView(heroSub, hsLp);
+        heroInfo.addView(mHeroDisplaySummaryTv, hsLp);
 
         heroTop.addView(heroInfo, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
@@ -724,8 +1030,16 @@ public class SettingsActivity extends Activity {
         masterSw.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             @Override
             public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                if (mSuppressPrefCallbacks) return;
                 mPrefs.edit().putBoolean(ModConfig.KEY_MODULE_ENABLED, isChecked).commit();
                 ModConfig.broadcastChanges(SettingsActivity.this, mPrefs);
+            }
+        });
+        mPrefSyncUpdaters.add(new Runnable() {
+            @Override
+            public void run() {
+                boolean want = mPrefs.getBoolean(ModConfig.KEY_MODULE_ENABLED, true);
+                if (masterSw.isChecked() != want) masterSw.setChecked(want);
             }
         });
         heroTop.addView(masterSw);
@@ -739,14 +1053,14 @@ public class SettingsActivity extends Activity {
 
         addDivider(heroCard);
 
-        // Quick-jump scope summary chips inside Hero Card
+        // Quick-jump scope summary tiles inside Hero Card
         LinearLayout scopeRow = new LinearLayout(this);
         scopeRow.setOrientation(mIsCompact ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
         scopeRow.setPadding(pad, dp(12), pad, dp(14));
 
         addQuickScopeTile(scopeRow, "Shared", "Window controls", COLOR_SHARED, 1, !mIsCompact);
         addQuickScopeTile(scopeRow, "Internal DeX", "Built-in taskbar & desktop", COLOR_INTERNAL, 2, !mIsCompact);
-        addQuickScopeTile(scopeRow, "External DeX", "Monitor taskbar & desktop", COLOR_EXTERNAL, 4, false);
+        addQuickScopeTile(scopeRow, "External DeX", "Monitor taskbar & desktop", COLOR_EXTERNAL, 5, false);
 
         heroCard.addView(scopeRow);
         page.addView(heroCard);
@@ -764,15 +1078,67 @@ public class SettingsActivity extends Activity {
         addSwitchRow(sysCard,
                 "Advanced Power Menu",
                 "Adds Soft Reboot, Recovery, Download Mode, Bootloader, Safe Mode, and Restart System UI to the power menu.",
-                ModConfig.KEY_ADVANCED_POWER_MENU, false, false);
+                ModConfig.KEY_ADVANCED_POWER_MENU, false, true);
+
+        LinearLayout lockHideRow = addSwitchRow(sysCard,
+                "Hide Power Menu Actions on Lockscreen",
+                "Hides DeX+ power menu actions while the device is locked.",
+                ModConfig.KEY_POWER_MENU_HIDE_LOCKSCREEN, false, true);
+        mPowerMenuDependents.add(lockHideRow);
+
+        ActionRowViews powerActionsRow = addActionRow(sysCard,
+                "Power Menu Actions",
+                buildPowerMenuActionsSummary(),
+                "Choose",
+                mSurfaceElevated,
+                mTextPrimary,
+                false,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        showPowerMenuActionsDialog();
+                    }
+                });
+        mPowerActionsSummaryTv = powerActionsRow.summaryTv;
+        mPowerMenuDependents.add(powerActionsRow.row);
         page.addView(sysCard);
+
+        addSectionLabel(page, "HOOK & DISPLAY DIAGNOSTICS", COLOR_OVERVIEW);
+        LinearLayout diagCard = createCard();
+        diagCard.setPadding(pad, dp(14), pad, dp(14));
+
+        mDiagHookStatusTv = new TextView(this);
+        mDiagHookStatusTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        mDiagHookStatusTv.setTypeface(mTypefaceBold);
+        diagCard.addView(mDiagHookStatusTv);
+
+        mDiagDexStatusTv = new TextView(this);
+        mDiagDexStatusTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f);
+        mDiagDexStatusTv.setTextColor(mTextSecondary);
+        LinearLayout.LayoutParams dexLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        dexLp.topMargin = dp(3);
+        diagCard.addView(mDiagDexStatusTv, dexLp);
+
+        View diagDiv = new View(this);
+        diagDiv.setBackgroundColor(mDividerColor);
+        LinearLayout.LayoutParams dDivLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+        dDivLp.topMargin = dp(10);
+        dDivLp.bottomMargin = dp(10);
+        diagCard.addView(diagDiv, dDivLp);
+
+        mDiagDisplayList = new LinearLayout(this);
+        mDiagDisplayList.setOrientation(LinearLayout.VERTICAL);
+        diagCard.addView(mDiagDisplayList);
+        page.addView(diagCard);
 
         addSectionLabel(page, "QUICK ACTIONS", COLOR_OVERVIEW);
         LinearLayout actionsCard = createCard();
         actionsCard.setPadding(pad, pad, pad, pad);
 
         TextView actionsDesc = new TextView(this);
-        actionsDesc.setText("Most changes apply immediately. Use Restart Desktop or Restart System UI when a layout or title bar needs a clean reload.");
+        actionsDesc.setText("Most changes apply immediately. Use Restart Desktop or Restart System UI when a layout or title bar needs a clean reload, or back up your settings to JSON.");
         actionsDesc.setTextColor(mTextSecondary);
         actionsDesc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.3f);
         LinearLayout.LayoutParams descLp = new LinearLayout.LayoutParams(
@@ -787,31 +1153,27 @@ public class SettingsActivity extends Activity {
         restartHomeBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
+                flushPendingSeekSaves();
                 ModConfig.broadcastChanges(SettingsActivity.this, mPrefs);
                 requestHostRestart("launcher", "com.sec.android.app.launcher");
                 Toast.makeText(SettingsActivity.this, "Restarting One UI Home...", Toast.LENGTH_SHORT).show();
             }
         });
-        row1.addView(restartHomeBtn, mIsCompact
-                ? new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-                : new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        row1.addView(new View(this), new LinearLayout.LayoutParams(mIsCompact ? dp(1) : dp(10), mIsCompact ? dp(8) : dp(1)));
+        addActionGridButton(row1, restartHomeBtn);
+        addActionGridSpacer(row1);
 
         Button restartSysUiBtn = createStyledButton("Restart System UI", mSurfaceElevated, mTextPrimary);
         restartSysUiBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
+                flushPendingSeekSaves();
                 ModConfig.broadcastChanges(SettingsActivity.this, mPrefs);
                 requestHostRestart("systemui", "com.android.systemui");
                 Toast.makeText(SettingsActivity.this, "Restarting System UI...", Toast.LENGTH_SHORT).show();
             }
         });
-        row1.addView(restartSysUiBtn, mIsCompact
-                ? new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-                : new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        row1.addView(new View(this), new LinearLayout.LayoutParams(mIsCompact ? dp(1) : dp(10), mIsCompact ? dp(8) : dp(1)));
+        addActionGridButton(row1, restartSysUiBtn);
+        addActionGridSpacer(row1);
 
         Button resetBtn = createStyledButton("Restore Defaults",
                 mIsDark ? Color.rgb(68, 34, 44) : Color.rgb(254, 226, 226),
@@ -825,24 +1187,401 @@ public class SettingsActivity extends Activity {
                         .setPositiveButton("Restore", new DialogInterface.OnClickListener() {
                             @Override
                             public void onClick(DialogInterface dialog, int which) {
+                                mPendingSeekSaves.clear();
                                 ModConfig.resetToDefaults(SettingsActivity.this, mPrefs);
                                 Toast.makeText(SettingsActivity.this,
                                         "Default settings restored", Toast.LENGTH_SHORT).show();
-                                recreate();
+                                rebuildUi();
                             }
                         })
                         .setNegativeButton("Cancel", null)
                         .show();
             }
         });
-        row1.addView(resetBtn, mIsCompact
+        addActionGridButton(row1, resetBtn);
+        actionsCard.addView(row1);
+
+        // Second row: Backup & Restore (JSON)
+        LinearLayout row2 = new LinearLayout(this);
+        row2.setOrientation(mIsCompact ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams row2Lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        row2Lp.topMargin = dp(10);
+
+        Button exportBtn = createStyledButton("Export Settings (JSON)", mSurfaceElevated, mTextPrimary);
+        exportBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                launchExportSettings();
+            }
+        });
+        addActionGridButton(row2, exportBtn);
+        addActionGridSpacer(row2);
+
+        Button importBtn = createStyledButton("Import Settings (JSON)", mSurfaceElevated, mTextPrimary);
+        importBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                launchImportSettings();
+            }
+        });
+        addActionGridButton(row2, importBtn);
+        actionsCard.addView(row2, row2Lp);
+
+        page.addView(actionsCard);
+        return page;
+    }
+
+    private void addActionGridButton(LinearLayout row, Button btn) {
+        row.addView(btn, mIsCompact
                 ? new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                 : new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+    }
 
-        actionsCard.addView(row1);
-        page.addView(actionsCard);
+    private void addActionGridSpacer(LinearLayout row) {
+        row.addView(new View(this), new LinearLayout.LayoutParams(
+                mIsCompact ? dp(1) : dp(10),
+                mIsCompact ? dp(8) : dp(1)));
+    }
 
-        return page;
+    private void refreshHeroAndDiagnostics() {
+        int extCount = countExternalDisplays();
+        if (mHeroDisplaySummaryTv != null) {
+            String displaySummary = extCount > 0
+                    ? ("Built-in Display + " + extCount + " External Display" + (extCount > 1 ? "s" : "") + " detected")
+                    : "Built-in Display active · No external monitor connected";
+            mHeroDisplaySummaryTv.setText(displaySummary);
+            mHeroDisplaySummaryTv.setTextColor(extCount > 0 ? COLOR_EXTERNAL : mTextSecondary);
+        }
+
+        if (mDiagHookStatusTv != null) {
+            boolean active = isModuleActive();
+            mDiagHookStatusTv.setText(active
+                    ? "LSPosed Hook Status: Active"
+                    : "LSPosed Hook Status: Inactive — enable DeX+ in LSPosed and reboot");
+            mDiagHookStatusTv.setTextColor(active ? COLOR_INTERNAL : COLOR_EXTERNAL);
+        }
+
+        if (mDiagDexStatusTv != null) {
+            boolean moduleOn = mPrefs.getBoolean(ModConfig.KEY_MODULE_ENABLED, true);
+            boolean forceDex = mPrefs.getBoolean(ModConfig.KEY_FORCE_INTERNAL_DEX, false);
+            boolean sysDexOn = false;
+            try {
+                sysDexOn = Settings.Global.getInt(getContentResolver(), ModConfig.EFFECTS_KEY, 0) == 1;
+            } catch (Throwable ignored) {}
+            String dexState;
+            if (!moduleOn) {
+                dexState = "Module Paused";
+            } else if (sysDexOn) {
+                dexState = "Active (One UI DeX)";
+            } else if (forceDex) {
+                dexState = "Active (Always-Active override)";
+            } else {
+                dexState = "Standby (turn on DeX or enable Always Active)";
+            }
+            mDiagDexStatusTv.setText("Internal DeX: " + dexState + " · Connected external displays: " + extCount);
+        }
+
+        if (mDiagDisplayList != null) {
+            mDiagDisplayList.removeAllViews();
+            int intScale = clampInt(
+                    mPrefs.getInt(ModConfig.KEY_INTERNAL_DEX_DPI_SCALE, ModConfig.DPI_SCALE_DEFAULT),
+                    ModConfig.INTERNAL_DPI_SCALE_MIN,
+                    ModConfig.INTERNAL_DPI_SCALE_MAX);
+            int extScale = clampInt(
+                    mPrefs.getInt(ModConfig.KEY_EXTERNAL_DEX_DPI_SCALE, ModConfig.DPI_SCALE_DEFAULT),
+                    ModConfig.EXTERNAL_DPI_SCALE_MIN,
+                    ModConfig.EXTERNAL_DPI_SCALE_MAX);
+            int sysBaseDpi = readSystemBaseDensityDpi();
+
+            Display[] displays = null;
+            try {
+                if (mDisplayManager != null) {
+                    displays = mDisplayManager.getDisplays();
+                }
+            } catch (Throwable ignored) {}
+
+            int shown = 0;
+            if (displays != null) {
+                for (Display d : displays) {
+                    if (d == null || !d.isValid()) continue;
+                    int id = d.getDisplayId();
+                    boolean isBuiltIn = (id == Display.DEFAULT_DISPLAY);
+                    DisplayMetrics dm = new DisplayMetrics();
+                    try {
+                        d.getRealMetrics(dm);
+                    } catch (Throwable ignored) {}
+
+                    StringBuilder line = new StringBuilder();
+                    line.append("Display ").append(id).append(isBuiltIn ? " (Built-in)" : " (External)");
+                    String name = null;
+                    try {
+                        name = d.getName();
+                    } catch (Throwable ignored) {}
+                    if (!isBuiltIn && name != null && !name.trim().isEmpty()) {
+                        line.append(" · ").append(name.trim());
+                    }
+                    line.append(": ");
+                    if (dm.widthPixels > 0 && dm.heightPixels > 0) {
+                        line.append(dm.widthPixels).append("×").append(dm.heightPixels);
+                    } else {
+                        line.append("Unknown size");
+                    }
+                    if (dm.densityDpi > 0) {
+                        line.append(" · ").append(dm.densityDpi).append(" dpi");
+                    }
+                    if (isBuiltIn && sysBaseDpi > 0) {
+                        line.append(" (base ").append(sysBaseDpi).append(")");
+                    }
+                    int scale = isBuiltIn ? intScale : extScale;
+                    line.append(String.format(Locale.US, " · %.2fx", scale / 100.0f));
+
+                    TextView rowTv = new TextView(this);
+                    rowTv.setText(line.toString());
+                    rowTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f);
+                    rowTv.setTextColor(isBuiltIn ? mTextPrimary : COLOR_EXTERNAL);
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    if (shown > 0) lp.topMargin = dp(4);
+                    mDiagDisplayList.addView(rowTv, lp);
+                    shown++;
+                }
+            }
+            if (shown == 0) {
+                TextView emptyTv = new TextView(this);
+                emptyTv.setText("Unable to enumerate displays.");
+                emptyTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f);
+                emptyTv.setTextColor(mTextSecondary);
+                mDiagDisplayList.addView(emptyTv);
+            }
+        }
+    }
+
+    private Set<String> getEnabledPowerMenuActionSet() {
+        String raw = mPrefs.getString(ModConfig.KEY_POWER_MENU_ACTIONS, ModConfig.DEFAULT_POWER_MENU_ACTIONS);
+        Set<String> enabled = new HashSet<>();
+        if (raw == null) raw = ModConfig.DEFAULT_POWER_MENU_ACTIONS;
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty() || POWER_ACTIONS_NONE_SENTINEL.equalsIgnoreCase(trimmed)) {
+            return enabled;
+        }
+        String[] parts = trimmed.split(",");
+        for (String p : parts) {
+            String id = p.trim();
+            if (!id.isEmpty()) enabled.add(id);
+        }
+        return enabled;
+    }
+
+    private String buildPowerMenuActionsSummary() {
+        Set<String> enabled = getEnabledPowerMenuActionSet();
+        List<String> labels = new ArrayList<>();
+        for (int i = 0; i < POWER_ACTION_IDS.length; i++) {
+            if (enabled.contains(POWER_ACTION_IDS[i])) {
+                labels.add(POWER_ACTION_LABELS[i]);
+            }
+        }
+        if (labels.isEmpty()) {
+            return "No power menu actions selected";
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append(labels.size()).append(" of ").append(POWER_ACTION_IDS.length).append(" enabled: ");
+        for (int i = 0; i < labels.size(); i++) {
+            if (i > 0) sb.append(", ");
+            sb.append(labels.get(i));
+        }
+        return sb.toString();
+    }
+
+    private void refreshPowerMenuSummary() {
+        if (mPowerActionsSummaryTv != null) {
+            mPowerActionsSummaryTv.setText(buildPowerMenuActionsSummary());
+        }
+    }
+
+    private void showPowerMenuActionsDialog() {
+        Set<String> enabled = getEnabledPowerMenuActionSet();
+        final boolean[] checked = new boolean[POWER_ACTION_IDS.length];
+        for (int i = 0; i < POWER_ACTION_IDS.length; i++) {
+            checked[i] = enabled.contains(POWER_ACTION_IDS[i]);
+        }
+
+        new AlertDialog.Builder(this)
+                .setTitle("Power Menu Actions")
+                .setMultiChoiceItems(POWER_ACTION_LABELS, checked, new DialogInterface.OnMultiChoiceClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which, boolean isChecked) {
+                        checked[which] = isChecked;
+                    }
+                })
+                .setPositiveButton("Save", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        StringBuilder sb = new StringBuilder();
+                        for (int i = 0; i < POWER_ACTION_IDS.length; i++) {
+                            if (checked[i]) {
+                                if (sb.length() > 0) sb.append(',');
+                                sb.append(POWER_ACTION_IDS[i]);
+                            }
+                        }
+                        String stored = sb.length() > 0 ? sb.toString() : POWER_ACTIONS_NONE_SENTINEL;
+                        mPrefs.edit().putString(ModConfig.KEY_POWER_MENU_ACTIONS, stored).commit();
+                        ModConfig.broadcastChanges(SettingsActivity.this, mPrefs);
+                        refreshPowerMenuSummary();
+                    }
+                })
+                .setNeutralButton("Select All", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        mPrefs.edit().putString(ModConfig.KEY_POWER_MENU_ACTIONS,
+                                ModConfig.DEFAULT_POWER_MENU_ACTIONS).commit();
+                        ModConfig.broadcastChanges(SettingsActivity.this, mPrefs);
+                        refreshPowerMenuSummary();
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void launchExportSettings() {
+        flushPendingSeekSaves();
+        try {
+            Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("application/json");
+            intent.putExtra(Intent.EXTRA_TITLE, "dexplus-settings.json");
+            startActivityForResult(intent, REQ_EXPORT_JSON);
+        } catch (Throwable t) {
+            showFallbackExportDialog();
+        }
+    }
+
+    private void showFallbackExportDialog() {
+        final String json = ModConfig.exportToJson(mPrefs);
+        final EditText box = new EditText(this);
+        box.setText(json);
+        box.setKeyListener(null);
+        box.setTextIsSelectable(true);
+        box.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setPadding(dp(18), dp(8), dp(18), dp(4));
+        wrap.addView(box);
+
+        new AlertDialog.Builder(this)
+                .setTitle("Export Settings (JSON)")
+                .setView(wrap)
+                .setPositiveButton("Copy JSON", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                        if (cm != null) {
+                            cm.setPrimaryClip(ClipData.newPlainText("DeX+ Settings", json));
+                            Toast.makeText(SettingsActivity.this, "Settings JSON copied", Toast.LENGTH_SHORT).show();
+                        }
+                    }
+                })
+                .setNegativeButton("Close", null)
+                .show();
+    }
+
+    private void handleExportJsonToUri(Uri uri) {
+        String json = ModConfig.exportToJson(mPrefs);
+        OutputStream out = null;
+        try {
+            out = getContentResolver().openOutputStream(uri, "wt");
+            if (out == null) {
+                out = getContentResolver().openOutputStream(uri);
+            }
+            if (out == null) throw new IllegalStateException("Cannot open output stream");
+            out.write(json.getBytes(StandardCharsets.UTF_8));
+            out.flush();
+            Toast.makeText(this, "Settings exported", Toast.LENGTH_SHORT).show();
+        } catch (Throwable t) {
+            Toast.makeText(this, "Export failed: " + t.getMessage(), Toast.LENGTH_LONG).show();
+        } finally {
+            if (out != null) {
+                try { out.close(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private void launchImportSettings() {
+        flushPendingSeekSaves();
+        try {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("*/*");
+            intent.putExtra(Intent.EXTRA_MIME_TYPES,
+                    new String[]{"application/json", "text/plain", "application/octet-stream"});
+            startActivityForResult(intent, REQ_IMPORT_JSON);
+        } catch (Throwable t) {
+            showFallbackImportDialog();
+        }
+    }
+
+    private void showFallbackImportDialog() {
+        final EditText input = new EditText(this);
+        input.setHint("Paste DeX+ JSON backup here");
+        input.setMinLines(4);
+        input.setMaxLines(10);
+        input.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setPadding(dp(18), dp(8), dp(18), dp(4));
+        wrap.addView(input);
+
+        new AlertDialog.Builder(this)
+                .setTitle("Import Settings (JSON)")
+                .setView(wrap)
+                .setPositiveButton("Import", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        applyImportedJson(input.getText().toString());
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void handleImportJsonFromUri(Uri uri) {
+        InputStream in = null;
+        try {
+            in = getContentResolver().openInputStream(uri);
+            if (in == null) throw new IllegalStateException("Cannot open input stream");
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int total = 0;
+            int read;
+            while ((read = in.read(buf)) != -1) {
+                total += read;
+                if (total > MAX_IMPORT_JSON_BYTES) {
+                    Toast.makeText(this, "Import file is too large (max 256 KB)", Toast.LENGTH_LONG).show();
+                    return;
+                }
+                baos.write(buf, 0, read);
+            }
+            String text = new String(baos.toByteArray(), StandardCharsets.UTF_8);
+            applyImportedJson(text);
+        } catch (Throwable t) {
+            Toast.makeText(this, "Import failed: " + t.getMessage(), Toast.LENGTH_LONG).show();
+        } finally {
+            if (in != null) {
+                try { in.close(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private void applyImportedJson(String rawJson) {
+        mPendingSeekSaves.clear();
+        int count = ModConfig.importFromJson(this, mPrefs, rawJson);
+        if (count < 0) {
+            Toast.makeText(this, "Invalid DeX+ settings JSON file", Toast.LENGTH_LONG).show();
+            return;
+        }
+        Toast.makeText(this, "Imported " + count + " setting" + (count == 1 ? "" : "s"), Toast.LENGTH_SHORT).show();
+        rebuildUi();
     }
 
     private void addQuickScopeTile(
@@ -859,13 +1598,13 @@ public class SettingsActivity extends Activity {
         bg.setCornerRadius(dp(12));
         bg.setColor(Color.argb(mIsDark ? 30 : 20, Color.red(color), Color.green(color), Color.blue(color)));
         bg.setStroke(dp(1), Color.argb(mIsDark ? 60 : 40, Color.red(color), Color.green(color), Color.blue(color)));
-        tile.setBackground(bg);
+        applyRippleBackground(tile, bg, Color.argb(44, Color.red(color), Color.green(color), Color.blue(color)), dp(12));
 
         TextView t = new TextView(this);
         t.setText(title);
         t.setTextColor(color);
         t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        t.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        t.setTypeface(mTypefaceBold);
         tile.addView(t);
 
         TextView s = new TextView(this);
@@ -921,6 +1660,10 @@ public class SettingsActivity extends Activity {
         addSectionLabel(page, "SHARED TITLE BAR BUTTONS", COLOR_SHARED);
         LinearLayout titleBarCard = createCard();
         addSwitchRow(titleBarCard,
+                "Window Back Button",
+                "Adds a Back button to freeform window title bars across Internal and External DeX for easy mouse navigation.",
+                ModConfig.KEY_BACK_BUTTON_ENABLED, true, true);
+        addSwitchRow(titleBarCard,
                 "Always-on-Top Pin Button",
                 "Adds a pin button to window title bars across Internal and External DeX to keep selected windows above others.",
                 ModConfig.KEY_PIN_BUTTON_ENABLED, true, true);
@@ -938,7 +1681,7 @@ public class SettingsActivity extends Activity {
                 ModConfig.KEY_HIDE_APP_CHEVRON, true, true);
         addSeekBarRow(titleBarCard,
                 "Window Corner Radius",
-                "Rounds floating window corners and outlines across displays. 0 is square.",
+                "Rounds floating window corners and outlines across displays. 0 is square. Maximized windows always use square corners.",
                 ModConfig.KEY_WINDOW_CORNER_RADIUS, 0, 48, systemCornerDp(), " dp", false, true, COLOR_SHARED);
         page.addView(titleBarCard);
 
@@ -948,18 +1691,18 @@ public class SettingsActivity extends Activity {
                 "Enable Enhanced Window Menu",
                 "Adds extra tools when clicking the app icon in a window's title bar.",
                 ModConfig.KEY_HEADER_MENU_CUSTOM_ENABLED, true, true);
-        addSwitchRow(menuCard,
+        mHeaderMenuDependents.add(addSwitchRow(menuCard,
                 "Window Opacity Slider",
-                "Adds a live transparency slider (20%–100%) to the app icon menu.",
-                ModConfig.KEY_ADD_TRANSPARENCY_SLIDER, true, true);
-        addSwitchRow(menuCard,
+                "Adds a live transparency slider (20%–100%) to the app icon menu. Tap the percentage label to reset to 100%.",
+                ModConfig.KEY_ADD_TRANSPARENCY_SLIDER, true, true));
+        mHeaderMenuDependents.add(addSwitchRow(menuCard,
                 "Center & Keep Awake Buttons",
                 "Adds quick buttons to center the window on screen and keep the screen awake while visible.",
-                ModConfig.KEY_ADD_EXTRA_WINDOW_TOOLS, true, true);
-        addSwitchRow(menuCard,
+                ModConfig.KEY_ADD_EXTRA_WINDOW_TOOLS, true, true));
+        mHeaderMenuDependents.add(addSwitchRow(menuCard,
                 "Show App Info Shortcut",
                 "Replaces Remove from workspace with a shortcut that opens the app's system App Info page.",
-                ModConfig.KEY_ADD_APP_INFO_BTN, true, true);
+                ModConfig.KEY_ADD_APP_INFO_BTN, true, true));
         addSeekBarRow(menuCard,
                 "Default Window Opacity",
                 "Starting opacity level for newly opened windows (Default: 100%).",
@@ -969,68 +1712,94 @@ public class SettingsActivity extends Activity {
         return page;
     }
 
-    private View buildInternalTaskbarPage() {
+    private View buildTaskbarPage(boolean external) {
         LinearLayout page = createPageContainer();
+        int accent = external ? COLOR_EXTERNAL : COLOR_INTERNAL;
 
-        addSectionLabel(page, "BUILT-IN TASKBAR & STATUS AREA", COLOR_INTERNAL);
+        if (external) {
+            addInfoBanner(page,
+                    "External DeX settings apply strictly to connected monitors and simulated secondary displays, leaving your built-in display untouched.",
+                    COLOR_EXTERNAL);
+        }
+
+        addSectionLabel(page,
+                external ? "EXTERNAL MONITOR TASKBAR" : "BUILT-IN TASKBAR & STATUS AREA",
+                accent);
         LinearLayout tbCard = createCard();
-        addSwitchRow(tbCard,
-                "Enable Desktop Taskbar",
-                "Shows the desktop taskbar with running apps, notification badge, quick settings, calendar, and audio controls on the built-in display.",
-                ModConfig.KEY_DEX_TASKBAR_ENABLED, true, true);
-        addSwitchRow(tbCard,
-                "Use Standard Notification & Quick Settings Shade",
-                "Clicking notification or quick settings buttons on the built-in taskbar opens the full pull-down system shade instead of compact popups.",
-                ModConfig.KEY_STATUS_PANEL_MODE, false, true, true);
-        addSwitchRow(tbCard,
-                "Show Search Button on Taskbar",
-                "Displays the Finder search button in the built-in taskbar status area.",
-                ModConfig.KEY_SHOW_DEX_FINDER_BTN, true, false);
+        if (!external) {
+            addSwitchRow(tbCard,
+                    "Enable Desktop Taskbar",
+                    "Shows the desktop taskbar with running apps, notification badge, quick settings, calendar, and audio controls on the built-in display.",
+                    ModConfig.KEY_DEX_TASKBAR_ENABLED, true, true);
+            mInternalTaskbarDependents.add(addSwitchRow(tbCard,
+                    "Use Standard Notification & Quick Settings Shade",
+                    "Clicking notification or quick settings buttons on the built-in taskbar opens the full pull-down system shade instead of compact popups.",
+                    ModConfig.KEY_STATUS_PANEL_MODE, false, true, true));
+            mInternalTaskbarDependents.add(addSwitchRow(tbCard,
+                    "Show Search Button on Taskbar",
+                    "Displays the Finder search button in the built-in taskbar status area.",
+                    ModConfig.KEY_SHOW_DEX_FINDER_BTN, true, false));
+        } else {
+            addSwitchRow(tbCard,
+                    "Show Search Button on External Taskbar",
+                    "Shows or hides the Finder search button on connected external monitors independently of the built-in taskbar.",
+                    ModConfig.KEY_EXTERNAL_SHOW_FINDER_BTN, true, false);
+        }
         page.addView(tbCard);
 
-        addSectionLabel(page, "BUILT-IN TASKBAR SIZING", COLOR_INTERNAL);
+        addSectionLabel(page,
+                external ? "EXTERNAL TASKBAR SIZING" : "BUILT-IN TASKBAR SIZING",
+                accent);
         LinearLayout scaleCard = createCard();
         addSeekBarRow(scaleCard,
-                "Taskbar Icon & Text Scale",
-                "Adjusts app icons and status indicators on the built-in display taskbar (Default: 100%).",
-                ModConfig.KEY_TASKBAR_ICON_SCALE, 70, 140, 100, "%", true, true, COLOR_INTERNAL);
+                external ? "External Taskbar Icon & Text Scale" : "Taskbar Icon & Text Scale",
+                external
+                        ? "Independent icon and indicator scale for external monitors (Default: 100%)."
+                        : "Adjusts app icons and status indicators on the built-in display taskbar (Default: 100%).",
+                external ? ModConfig.KEY_EXTERNAL_TASKBAR_ICON_SCALE : ModConfig.KEY_TASKBAR_ICON_SCALE,
+                70, 140, 100, "%", true, true, accent);
         addSeekBarRow(scaleCard,
-                "Taskbar Height",
-                "Adjusts the overall height of the built-in display taskbar (Default: 100%).",
-                ModConfig.KEY_TASKBAR_HEIGHT_SCALE, 75, 135, 100, "%", false, true, COLOR_INTERNAL);
+                external ? "External Taskbar Height" : "Taskbar Height",
+                external
+                        ? "Independent taskbar height multiplier for external monitors (Default: 100%)."
+                        : "Adjusts the overall height of the built-in display taskbar (Default: 100%).",
+                external ? ModConfig.KEY_EXTERNAL_TASKBAR_HEIGHT_SCALE : ModConfig.KEY_TASKBAR_HEIGHT_SCALE,
+                75, 135, 100, "%", false, true, accent);
+        if (!external) {
+            mInternalTaskbarDependents.add(scaleCard);
+        }
         page.addView(scaleCard);
 
         return page;
     }
 
-    private View buildInternalDpiPage() {
+    private View buildDpiPage(boolean external) {
         LinearLayout page = createPageContainer();
+        int accent = external ? COLOR_EXTERNAL : COLOR_INTERNAL;
 
         addInfoBanner(page,
-                "Multiplies the built-in display's original system density at runtime while Internal DeX is active. Android's stored system DPI stays untouched and never compounds across reboots.",
-                COLOR_INTERNAL);
+                external
+                        ? "Multiplies density strictly on connected external monitors and simulated secondary displays at runtime without changing Android's stored system DPI or affecting the built-in display. One UI Home automatically refreshes the external workspace after a DPI change."
+                        : "Multiplies the built-in display's original system density at runtime while Internal DeX is active. Android's stored system DPI stays untouched and never compounds across reboots.",
+                accent);
 
-        addSectionLabel(page, "INTERNAL DISPLAY DPI", COLOR_INTERNAL);
+        addSectionLabel(page,
+                external ? "EXTERNAL DISPLAY DPI" : "INTERNAL DISPLAY DPI",
+                accent);
         LinearLayout dpiCard = createCard();
         addSeekBarRow(dpiCard,
-                "Internal DeX DPI Multiplier",
-                "Runtime multiplier applied on top of the built-in display's original system DPI while Internal DeX is active. Affects apps, windows, and UI without modifying system settings (1.00x = unchanged).",
-                ModConfig.KEY_INTERNAL_DEX_DPI_SCALE,
-                ModConfig.INTERNAL_DPI_SCALE_MIN,
-                ModConfig.INTERNAL_DPI_SCALE_MAX,
+                external ? "External DeX DPI Multiplier" : "Internal DeX DPI Multiplier",
+                external
+                        ? "Runtime multiplier applied on top of the external display's original system DPI. Affects apps, windows, and taskbar independently of the built-in display without modifying system settings (1.00x = unchanged)."
+                        : "Runtime multiplier applied on top of the built-in display's original system DPI while Internal DeX is active. Affects apps, windows, and UI without modifying system settings (1.00x = unchanged).",
+                external ? ModConfig.KEY_EXTERNAL_DEX_DPI_SCALE : ModConfig.KEY_INTERNAL_DEX_DPI_SCALE,
+                external ? ModConfig.EXTERNAL_DPI_SCALE_MIN : ModConfig.INTERNAL_DPI_SCALE_MIN,
+                external ? ModConfig.EXTERNAL_DPI_SCALE_MAX : ModConfig.INTERNAL_DPI_SCALE_MAX,
                 ModConfig.DPI_SCALE_DEFAULT,
-                "x", false, true, COLOR_INTERNAL);
+                "x", false, true, accent);
         page.addView(dpiCard);
 
         return page;
-    }
-
-    private View buildInternalDesktopPage() {
-        return buildDesktopInstancePage(false);
-    }
-
-    private View buildExternalDesktopPage() {
-        return buildDesktopInstancePage(true);
     }
 
     private View buildDesktopInstancePage(final boolean external) {
@@ -1055,7 +1824,7 @@ public class SettingsActivity extends Activity {
 
         if (external) {
             addInfoBanner(page,
-                    "External Desktop runs as an independent instance with its own settings and shortcuts. If both desktops use File-Based mode with the same folder, their horizontal grid automatically syncs to the wider column count.",
+                    "External Desktop runs as an independent instance with its own settings and shortcuts. If both desktops use File-Based mode with the same folder while a monitor is connected, their horizontal grid automatically syncs to the wider column count.",
                     COLOR_EXTERNAL);
 
             addSectionLabel(page, "EXTERNAL MONITOR DESKTOP", accent);
@@ -1069,56 +1838,34 @@ public class SettingsActivity extends Activity {
 
         addSectionLabel(page, "PROFILE SYNC", accent);
         LinearLayout copyCard = createCard();
-        LinearLayout copyRow = new LinearLayout(this);
-        copyRow.setOrientation(LinearLayout.HORIZONTAL);
-        copyRow.setGravity(Gravity.CENTER_VERTICAL);
-        int pad = dp(18);
-        copyRow.setPadding(pad, dp(14), pad, dp(14));
-
-        LinearLayout copyTextCol = new LinearLayout(this);
-        copyTextCol.setOrientation(LinearLayout.VERTICAL);
-        TextView copyTitle = new TextView(this);
-        copyTitle.setText("Copy Settings from " + otherLabel);
-        copyTitle.setTextColor(mTextPrimary);
-        copyTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
-        copyTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        copyTextCol.addView(copyTitle);
-
-        TextView copySum = new TextView(this);
-        copySum.setText("Copies workspace toggles, folder path, \"New\" menu file types, and icon size from " + otherLabel + " into " + label + ".");
-        copySum.setTextColor(mTextSecondary);
-        copySum.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f);
-        LinearLayout.LayoutParams copySumLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        copySumLp.topMargin = dp(3);
-        copyTextCol.addView(copySum, copySumLp);
-        copyRow.addView(copyTextCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        Button copyBtn = createStyledButton("Copy", accent, Color.WHITE);
-        copyBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                new AlertDialog.Builder(SettingsActivity.this)
-                        .setTitle("Copy from " + otherLabel)
-                        .setMessage("Overwrite all " + label + " settings with " + otherLabel + "'s current settings?")
-                        .setPositiveButton("Copy", new DialogInterface.OnClickListener() {
-                            @Override
-                            public void onClick(DialogInterface dialog, int which) {
-                                copyDesktopSettings(!external);
-                                Toast.makeText(SettingsActivity.this,
-                                        "Copied settings from " + otherLabel, Toast.LENGTH_SHORT).show();
-                                recreate();
-                            }
-                        })
-                        .setNegativeButton("Cancel", null)
-                        .show();
-            }
-        });
-        LinearLayout.LayoutParams copyBtnLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        copyBtnLp.setMarginStart(dp(12));
-        copyRow.addView(copyBtn, copyBtnLp);
-        copyCard.addView(copyRow);
+        addActionRow(copyCard,
+                "Copy Settings from " + otherLabel,
+                "Copies workspace toggles, folder path, \"New\" menu file types, and icon size from " + otherLabel + " into " + label + ".",
+                "Copy",
+                accent,
+                Color.WHITE,
+                false,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        new AlertDialog.Builder(SettingsActivity.this)
+                                .setTitle("Copy from " + otherLabel)
+                                .setMessage("Overwrite all " + label + " settings with " + otherLabel + "'s current settings?")
+                                .setPositiveButton("Copy", new DialogInterface.OnClickListener() {
+                                    @Override
+                                    public void onClick(DialogInterface dialog, int which) {
+                                        flushPendingSeekSaves();
+                                        copyDesktopSettings(!external);
+                                        Toast.makeText(SettingsActivity.this,
+                                                "Copied settings from " + otherLabel, Toast.LENGTH_SHORT).show();
+                                        rebuildUi();
+                                    }
+                                })
+                                .setNegativeButton("Cancel", null)
+                                .show();
+                    }
+                });
+        if (external) mExternalDesktopDependents.add(copyCard);
         page.addView(copyCard);
 
         addSectionLabel(page, external ? "EXTERNAL DESKTOP WORKSPACE" : "DESKTOP WORKSPACE", accent);
@@ -1139,16 +1886,28 @@ public class SettingsActivity extends Activity {
                 "File-Based Desktop",
                 "Uses a real folder on internal storage where each shortcut is a .dexsc file and folders, videos, images, or files appear directly on the desktop.",
                 keyFileBased, false, true);
-        addFolderPathRow(wsCard,
+        LinearLayout folderRow = addFolderPathRow(wsCard,
                 "Desktop Folder Path",
                 keyFolderPath,
                 ModConfig.getDefaultDesktopFolderPath(),
+                external,
                 accent);
+        if (external) {
+            mExternalDesktopDependents.add(wsCard);
+            mExternalFileBasedDependents.add(folderRow);
+        } else {
+            mInternalFileBasedDependents.add(folderRow);
+        }
         page.addView(wsCard);
 
         addSectionLabel(page, "\"NEW\" MENU FILE TYPES", accent);
         LinearLayout newTypesCard = createCard();
         addNewFileTypesSection(newTypesCard, external, accent);
+        if (external) {
+            mExternalFileBasedDependents.add(newTypesCard);
+        } else {
+            mInternalFileBasedDependents.add(newTypesCard);
+        }
         page.addView(newTypesCard);
 
         addSectionLabel(page, external ? "EXTERNAL ICON SIZE" : "BUILT-IN ICON SIZE", accent);
@@ -1161,6 +1920,7 @@ public class SettingsActivity extends Activity {
                 keyIconScale, 70, 140, 100, "%", false, true, accent);
         if (external) {
             mExternalIconScaleRow = iconScaleHandle;
+            mExternalDesktopDependents.add(gridCard);
         } else {
             mInternalIconScaleRow = iconScaleHandle;
         }
@@ -1168,134 +1928,137 @@ public class SettingsActivity extends Activity {
 
         addSectionLabel(page, "SHORTCUT MANAGEMENT", accent);
         LinearLayout resetCard = createCard();
+        addActionRow(resetCard,
+                "Create Classic Icons in Desktop Folder",
+                "Creates .dexsc shortcut files in this desktop's folder from its classic desktop icons.",
+                "Create Files",
+                mSurfaceElevated,
+                mTextPrimary,
+                true,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        handleImportLegacyShortcuts(external, scope);
+                    }
+                });
 
-        LinearLayout importRow = new LinearLayout(this);
-        importRow.setOrientation(LinearLayout.HORIZONTAL);
-        importRow.setGravity(Gravity.CENTER_VERTICAL);
-        importRow.setPadding(pad, pad, pad, pad);
-
-        LinearLayout importCol = new LinearLayout(this);
-        importCol.setOrientation(LinearLayout.VERTICAL);
-        TextView importTitle = new TextView(this);
-        importTitle.setText("Create Classic Icons in Desktop Folder");
-        importTitle.setTextColor(mTextPrimary);
-        importTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
-        importTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        importCol.addView(importTitle);
-
-        TextView importSum = new TextView(this);
-        importSum.setText("Creates .dexsc shortcut files in this desktop's folder from its classic desktop icons.");
-        importSum.setTextColor(mTextSecondary);
-        importSum.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f);
-        LinearLayout.LayoutParams importSumLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        importSumLp.topMargin = dp(3);
-        importCol.addView(importSum, importSumLp);
-
-        importRow.addView(importCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        Button importBtn = createStyledButton("Create Files", mSurfaceElevated, mTextPrimary);
-        importBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                Intent cmd = new Intent(ModConfig.ACTION_DESKTOP_COMMAND);
-                cmd.putExtra("command", "import_legacy_shortcuts");
-                cmd.putExtra("scope", scope);
-                sendBroadcast(cmd);
-            }
-        });
-        LinearLayout.LayoutParams importBtnLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        importBtnLp.setMarginStart(dp(12));
-        importRow.addView(importBtn, importBtnLp);
-        resetCard.addView(importRow);
-
-        addDivider(resetCard);
-
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(pad, pad, pad, pad);
-
-        LinearLayout textCol = new LinearLayout(this);
-        textCol.setOrientation(LinearLayout.VERTICAL);
-        TextView t = new TextView(this);
-        t.setText("Reset " + label + " Shortcuts");
-        t.setTextColor(mTextPrimary);
-        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
-        t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        textCol.addView(t);
-
-        TextView s = new TextView(this);
-        s.setText("Resets this desktop's shortcuts back to only the System Settings icon.");
-        s.setTextColor(mTextSecondary);
-        s.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f);
-        LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        sLp.topMargin = dp(3);
-        textCol.addView(s, sLp);
-
-        row.addView(textCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        Button resetShortcutsBtn = createStyledButton("Reset Shortcuts", mSurfaceElevated, mTextPrimary);
-        resetShortcutsBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                new AlertDialog.Builder(SettingsActivity.this)
-                        .setTitle("Reset " + label + " Shortcuts")
-                        .setMessage("Reset " + label + " shortcuts back to only the System Settings icon?")
-                        .setPositiveButton("Reset", new DialogInterface.OnClickListener() {
-                            @Override
-                            public void onClick(DialogInterface dialog, int which) {
-                                Intent cmd = new Intent(ModConfig.ACTION_DESKTOP_COMMAND);
-                                cmd.putExtra("command", "reset_shortcuts");
-                                cmd.putExtra("scope", scope);
-                                sendBroadcast(cmd);
-                                Toast.makeText(SettingsActivity.this,
-                                        label + " shortcuts reset", Toast.LENGTH_SHORT).show();
-                            }
-                        })
-                        .setNegativeButton("Cancel", null)
-                        .show();
-            }
-        });
-        row.addView(resetShortcutsBtn);
-        resetCard.addView(row);
+        addActionRow(resetCard,
+                "Reset " + label + " Shortcuts",
+                "Resets this desktop's shortcuts back to only the System Settings icon.",
+                "Reset Shortcuts",
+                mSurfaceElevated,
+                mTextPrimary,
+                false,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        new AlertDialog.Builder(SettingsActivity.this)
+                                .setTitle("Reset " + label + " Shortcuts")
+                                .setMessage("Reset " + label + " shortcuts back to only the System Settings icon?")
+                                .setPositiveButton("Reset", new DialogInterface.OnClickListener() {
+                                    @Override
+                                    public void onClick(DialogInterface dialog, int which) {
+                                        handleResetDesktopShortcuts(external, scope, label, keyFolderPath);
+                                    }
+                                })
+                                .setNegativeButton("Cancel", null)
+                                .show();
+                    }
+                });
+        if (external) mExternalDesktopDependents.add(resetCard);
         page.addView(resetCard);
 
         return page;
     }
 
+    private void handleImportLegacyShortcuts(boolean external, String scope) {
+        if (external && (!mPrefs.getBoolean(ModConfig.KEY_EXTERNAL_DESKTOP_ENABLED, false)
+                || countExternalDisplays() == 0)) {
+            Toast.makeText(this,
+                    "Connect an external display with External Desktop enabled to create its shortcut files",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        Intent cmd = new Intent(ModConfig.ACTION_DESKTOP_COMMAND);
+        cmd.setPackage("com.sec.android.app.launcher");
+        cmd.putExtra("command", "import_legacy_shortcuts");
+        cmd.putExtra("scope", scope);
+        sendBroadcast(cmd);
+        Toast.makeText(this, "Exporting classic shortcuts to desktop folder...", Toast.LENGTH_SHORT).show();
+    }
+
+    private void handleResetDesktopShortcuts(boolean external, String scope, String label, String keyFolderPath) {
+        boolean externalDisconnected = external && countExternalDisplays() == 0;
+        if (externalDisconnected) {
+            boolean extFileBased = mPrefs.getBoolean(ModConfig.KEY_EXTERNAL_DESKTOP_FILE_BASED, false);
+            if (extFileBased && Environment.isExternalStorageManager()) {
+                String path = mPrefs.getString(keyFolderPath, ModConfig.getDefaultDesktopFolderPath());
+                int removed = resetFolderShortcutFilesDirectly(path);
+                refreshFolderStatus(mExternalFolderHandle);
+                Toast.makeText(this,
+                        "Cleared " + removed + " shortcut file(s) from External Desktop folder",
+                        Toast.LENGTH_SHORT).show();
+                return;
+            }
+            Toast.makeText(this,
+                    "Connect an external display to reset External Desktop shortcuts",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        Intent cmd = new Intent(ModConfig.ACTION_DESKTOP_COMMAND);
+        cmd.setPackage("com.sec.android.app.launcher");
+        cmd.putExtra("command", "reset_shortcuts");
+        cmd.putExtra("scope", scope);
+        sendBroadcast(cmd);
+        Toast.makeText(this, label + " shortcuts reset", Toast.LENGTH_SHORT).show();
+    }
+
+    private static int resetFolderShortcutFilesDirectly(String folderPath) {
+        if (folderPath == null || folderPath.trim().isEmpty()) return 0;
+        if (ModConfig.validateDesktopFolderPath(folderPath) != null) return 0;
+        File dir = new File(ModConfig.normalizeDesktopFolderPath(folderPath));
+        if (!dir.exists() || !dir.isDirectory()) return 0;
+        int removed = 0;
+        File[] files = dir.listFiles();
+        if (files != null) {
+            for (File f : files) {
+                if (f == null || f.isDirectory()) continue;
+                String lower = f.getName().toLowerCase(Locale.ROOT);
+                if (lower.endsWith(ModConfig.DEXSC_EXT)) {
+                    if (f.delete()) removed++;
+                }
+            }
+        }
+        //noinspection ResultOfMethodCallIgnored
+        new File(dir, ".dexplus_layout").delete();
+        //noinspection ResultOfMethodCallIgnored
+        new File(dir, ".dexplus_order").delete();
+        //noinspection ResultOfMethodCallIgnored
+        new File(dir, ".dexplus_initialized").delete();
+        return removed;
+    }
+
     private void copyDesktopSettings(boolean fromExternalToInternal) {
-        String srcFreeform = fromExternalToInternal ? ModConfig.KEY_EXTERNAL_DESKTOP_FREEFORM_LAUNCH : ModConfig.KEY_DESKTOP_FREEFORM_LAUNCH;
-        String dstFreeform = fromExternalToInternal ? ModConfig.KEY_DESKTOP_FREEFORM_LAUNCH : ModConfig.KEY_EXTERNAL_DESKTOP_FREEFORM_LAUNCH;
+        int srcIdx = fromExternalToInternal ? 1 : 0;
+        int dstIdx = fromExternalToInternal ? 0 : 1;
 
-        String srcFreePlace = fromExternalToInternal ? ModConfig.KEY_EXTERNAL_DESKTOP_FREE_PLACEMENT : ModConfig.KEY_DESKTOP_FREE_PLACEMENT;
-        String dstFreePlace = fromExternalToInternal ? ModConfig.KEY_DESKTOP_FREE_PLACEMENT : ModConfig.KEY_EXTERNAL_DESKTOP_FREE_PLACEMENT;
+        SharedPreferences.Editor ed = mPrefs.edit();
+        for (String[] entry : DESKTOP_COPY_BOOL_KEYS) {
+            boolean def = "1".equals(entry[2]);
+            ed.putBoolean(entry[dstIdx], mPrefs.getBoolean(entry[srcIdx], def));
+        }
 
-        String srcDoubleClick = fromExternalToInternal ? ModConfig.KEY_EXTERNAL_DESKTOP_DOUBLE_CLICK : ModConfig.KEY_DESKTOP_DOUBLE_CLICK;
-        String dstDoubleClick = fromExternalToInternal ? ModConfig.KEY_DESKTOP_DOUBLE_CLICK : ModConfig.KEY_EXTERNAL_DESKTOP_DOUBLE_CLICK;
-
-        String srcFileBased = fromExternalToInternal ? ModConfig.KEY_EXTERNAL_DESKTOP_FILE_BASED : ModConfig.KEY_DESKTOP_FILE_BASED;
-        String dstFileBased = fromExternalToInternal ? ModConfig.KEY_DESKTOP_FILE_BASED : ModConfig.KEY_EXTERNAL_DESKTOP_FILE_BASED;
-
+        String defaultFolder = ModConfig.getDefaultDesktopFolderPath();
         String srcFolder = fromExternalToInternal ? ModConfig.KEY_EXTERNAL_DESKTOP_FOLDER_PATH : ModConfig.KEY_DESKTOP_FOLDER_PATH;
         String dstFolder = fromExternalToInternal ? ModConfig.KEY_DESKTOP_FOLDER_PATH : ModConfig.KEY_EXTERNAL_DESKTOP_FOLDER_PATH;
+        ed.putString(dstFolder, mPrefs.getString(srcFolder, defaultFolder));
 
         String srcNewTypes = fromExternalToInternal ? ModConfig.KEY_EXTERNAL_DESKTOP_NEW_FILE_TYPES : ModConfig.KEY_DESKTOP_NEW_FILE_TYPES;
         String dstNewTypes = fromExternalToInternal ? ModConfig.KEY_DESKTOP_NEW_FILE_TYPES : ModConfig.KEY_EXTERNAL_DESKTOP_NEW_FILE_TYPES;
+        ed.putString(dstNewTypes, mPrefs.getString(srcNewTypes, ModConfig.DEFAULT_DESKTOP_NEW_FILE_TYPES));
 
         String srcIconScale = fromExternalToInternal ? ModConfig.KEY_EXTERNAL_DESKTOP_ICON_SCALE : ModConfig.KEY_DESKTOP_ICON_SCALE;
         String dstIconScale = fromExternalToInternal ? ModConfig.KEY_DESKTOP_ICON_SCALE : ModConfig.KEY_EXTERNAL_DESKTOP_ICON_SCALE;
-
-        String defaultFolder = ModConfig.getDefaultDesktopFolderPath();
-        SharedPreferences.Editor ed = mPrefs.edit();
-        ed.putBoolean(dstFreeform, mPrefs.getBoolean(srcFreeform, true));
-        ed.putBoolean(dstFreePlace, mPrefs.getBoolean(srcFreePlace, true));
-        ed.putBoolean(dstDoubleClick, mPrefs.getBoolean(srcDoubleClick, true));
-        ed.putBoolean(dstFileBased, mPrefs.getBoolean(srcFileBased, false));
-        ed.putString(dstFolder, mPrefs.getString(srcFolder, defaultFolder));
-        ed.putString(dstNewTypes, mPrefs.getString(srcNewTypes, ModConfig.DEFAULT_DESKTOP_NEW_FILE_TYPES));
         if (mPrefs.contains(srcIconScale)) {
             ed.putInt(dstIconScale, mPrefs.getInt(srcIconScale, 100));
         } else {
@@ -1317,20 +2080,20 @@ public class SettingsActivity extends Activity {
 
         if (!sharedFolder) {
             if (mInternalIconScaleRow != null) mInternalIconScaleRow.setSyncedDisabled(false, null);
-            if (mExternalIconScaleRow != null) mExternalIconScaleRow.setSyncedDisabled(false, null);
+            if (mExternalIconScaleRow != null && extEnabled) mExternalIconScaleRow.setSyncedDisabled(false, null);
             return;
         }
 
         DisplayMetrics builtInDm = getResources().getDisplayMetrics();
         int intW = builtInDm.widthPixels;
         float intDensity = builtInDm.density;
-        int extW = 1920;
+        int extW = 0;
         float extDensity = 1.0f;
+        boolean foundExternal = false;
         try {
-            DisplayManager dmgr = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
-            if (dmgr != null) {
-                Display defDisp = dmgr.getDisplay(Display.DEFAULT_DISPLAY);
-                if (defDisp != null) {
+            if (mDisplayManager != null) {
+                Display defDisp = mDisplayManager.getDisplay(Display.DEFAULT_DISPLAY);
+                if (defDisp != null && defDisp.isValid()) {
                     DisplayMetrics dm0 = new DisplayMetrics();
                     defDisp.getRealMetrics(dm0);
                     if (dm0.widthPixels > 0) {
@@ -1338,25 +2101,33 @@ public class SettingsActivity extends Activity {
                         intDensity = dm0.density;
                     }
                 }
-                Display[] displays = dmgr.getDisplays();
+                Display[] displays = mDisplayManager.getDisplays();
                 if (displays != null) {
                     for (Display d : displays) {
-                        if (d != null && d.getDisplayId() != Display.DEFAULT_DISPLAY) {
+                        if (d != null && d.getDisplayId() != Display.DEFAULT_DISPLAY && d.isValid()) {
                             DisplayMetrics dme = new DisplayMetrics();
                             d.getRealMetrics(dme);
                             if (dme.widthPixels > 0) {
                                 extW = dme.widthPixels;
                                 extDensity = dme.density;
+                                foundExternal = true;
+                                break;
                             }
-                            break;
                         }
                     }
                 }
             }
         } catch (Throwable ignored) {}
 
-        int intScale = Math.max(65, Math.min(150, mPrefs.getInt(ModConfig.KEY_DESKTOP_ICON_SCALE, 100)));
-        int extScale = Math.max(65, Math.min(150, mPrefs.getInt(ModConfig.KEY_EXTERNAL_DESKTOP_ICON_SCALE, 100)));
+        // Do not fake an external monitor width or disable controls when no monitor is connected.
+        if (!foundExternal) {
+            if (mInternalIconScaleRow != null) mInternalIconScaleRow.setSyncedDisabled(false, null);
+            if (mExternalIconScaleRow != null) mExternalIconScaleRow.setSyncedDisabled(false, null);
+            return;
+        }
+
+        int intScale = clampInt(mPrefs.getInt(ModConfig.KEY_DESKTOP_ICON_SCALE, 100), 70, 140);
+        int extScale = clampInt(mPrefs.getInt(ModConfig.KEY_EXTERNAL_DESKTOP_ICON_SCALE, 100), 70, 140);
         int intCols = ModConfig.computeDesktopNaturalCols(intW, intDensity, intScale);
         int extCols = ModConfig.computeDesktopNaturalCols(extW, extDensity, extScale);
 
@@ -1384,58 +2155,6 @@ public class SettingsActivity extends Activity {
             if (mInternalIconScaleRow != null) mInternalIconScaleRow.setSyncedDisabled(false, null);
             if (mExternalIconScaleRow != null) mExternalIconScaleRow.setSyncedDisabled(false, null);
         }
-    }
-
-    private View buildExternalTaskbarPage() {
-        LinearLayout page = createPageContainer();
-
-        addInfoBanner(page,
-                "External DeX settings apply strictly to connected monitors and simulated secondary displays, leaving your built-in display untouched.",
-                COLOR_EXTERNAL);
-
-        addSectionLabel(page, "EXTERNAL MONITOR TASKBAR", COLOR_EXTERNAL);
-        LinearLayout extTbCard = createCard();
-        addSwitchRow(extTbCard,
-                "Show Search Button on External Taskbar",
-                "Shows or hides the Finder search button on connected external monitors independently of the built-in taskbar.",
-                ModConfig.KEY_EXTERNAL_SHOW_FINDER_BTN, true, false);
-        page.addView(extTbCard);
-
-        addSectionLabel(page, "EXTERNAL TASKBAR SIZING", COLOR_EXTERNAL);
-        LinearLayout extScaleCard = createCard();
-        addSeekBarRow(extScaleCard,
-                "External Taskbar Icon & Text Scale",
-                "Independent icon and indicator scale for external monitors (Default: 100%).",
-                ModConfig.KEY_EXTERNAL_TASKBAR_ICON_SCALE, 70, 140, 100, "%", true, true, COLOR_EXTERNAL);
-        addSeekBarRow(extScaleCard,
-                "External Taskbar Height",
-                "Independent taskbar height multiplier for external monitors (Default: 100%).",
-                ModConfig.KEY_EXTERNAL_TASKBAR_HEIGHT_SCALE, 75, 135, 100, "%", false, true, COLOR_EXTERNAL);
-        page.addView(extScaleCard);
-
-        return page;
-    }
-
-    private View buildExternalDpiPage() {
-        LinearLayout page = createPageContainer();
-
-        addInfoBanner(page,
-                "Multiplies density strictly on connected external monitors and simulated secondary displays at runtime without changing Android's stored system DPI or affecting the built-in display. One UI Home automatically refreshes the external workspace after a DPI change.",
-                COLOR_EXTERNAL);
-
-        addSectionLabel(page, "EXTERNAL DISPLAY DPI", COLOR_EXTERNAL);
-        LinearLayout extDpiCard = createCard();
-        addSeekBarRow(extDpiCard,
-                "External DeX DPI Multiplier",
-                "Runtime multiplier applied on top of the external display's original system DPI. Affects apps, windows, and taskbar independently of the built-in display without modifying system settings (1.00x = unchanged).",
-                ModConfig.KEY_EXTERNAL_DEX_DPI_SCALE,
-                ModConfig.EXTERNAL_DPI_SCALE_MIN,
-                ModConfig.EXTERNAL_DPI_SCALE_MAX,
-                ModConfig.DPI_SCALE_DEFAULT,
-                "x", false, true, COLOR_EXTERNAL);
-        page.addView(extDpiCard);
-
-        return page;
     }
 
     private void addInfoBanner(LinearLayout parent, String text, int accent) {
@@ -1489,14 +2208,32 @@ public class SettingsActivity extends Activity {
         btn.setAllCaps(false);
         btn.setTextColor(fgColor);
         btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        btn.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        btn.setTypeface(mTypefaceBold);
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(bgColor);
         bg.setCornerRadius(dp(11));
-        btn.setBackground(bg);
+        int ripple = Color.argb(56, Color.red(fgColor), Color.green(fgColor), Color.blue(fgColor));
+        applyRippleBackground(btn, bg, ripple, dp(11));
         btn.setPadding(dp(14), dp(10), dp(14), dp(10));
+        btn.setMinimumHeight(0);
+        btn.setMinHeight(0);
+        btn.setMinimumWidth(0);
+        btn.setMinWidth(0);
         btn.setStateListAnimator(null);
         return btn;
+    }
+
+    private void applyRowRipple(View row) {
+        GradientDrawable mask = new GradientDrawable();
+        mask.setColor(Color.WHITE);
+        row.setBackground(new RippleDrawable(ColorStateList.valueOf(mRippleColor), null, mask));
+    }
+
+    private static void applyRippleBackground(View v, Drawable content, int rippleColor, float cornerRadiusPx) {
+        GradientDrawable mask = new GradientDrawable();
+        mask.setColor(Color.WHITE);
+        mask.setCornerRadius(cornerRadiusPx);
+        v.setBackground(new RippleDrawable(ColorStateList.valueOf(rippleColor), content, mask));
     }
 
     private void addSectionLabel(LinearLayout parent, String title, int color) {
@@ -1504,7 +2241,7 @@ public class SettingsActivity extends Activity {
         tv.setText(title);
         tv.setTextColor(color);
         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f);
-        tv.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        tv.setTypeface(mTypefaceBold);
         tv.setLetterSpacing(0.06f);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -1529,30 +2266,32 @@ public class SettingsActivity extends Activity {
         return card;
     }
 
-    private void addSwitchRow(
-            LinearLayout card,
-            String title,
-            String summary,
-            final String key,
-            boolean defaultValue,
-            boolean showDivider) {
-        addSwitchRow(card, title, summary, key, defaultValue, showDivider, false);
+    private static final class ActionRowViews {
+        final LinearLayout row;
+        final TextView summaryTv;
+
+        ActionRowViews(LinearLayout row, TextView summaryTv) {
+            this.row = row;
+            this.summaryTv = summaryTv;
+        }
     }
 
-    private void addSwitchRow(
+    private ActionRowViews addActionRow(
             LinearLayout card,
             String title,
             String summary,
-            final String key,
-            boolean defaultValue,
+            String buttonText,
+            int buttonBg,
+            int buttonFg,
             boolean showDivider,
-            final boolean storeAsInt01) {
+            final View.OnClickListener onClick) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         int padH = dp(18);
         int padV = dp(14);
         row.setPadding(padH, padV, padH, padV);
+        applyRowRipple(row);
 
         LinearLayout textCol = new LinearLayout(this);
         textCol.setOrientation(LinearLayout.VERTICAL);
@@ -1561,7 +2300,69 @@ public class SettingsActivity extends Activity {
         titleTv.setText(title);
         titleTv.setTextColor(mTextPrimary);
         titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
-        titleTv.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        titleTv.setTypeface(mTypefaceMedium);
+        textCol.addView(titleTv);
+
+        TextView sumTv = new TextView(this);
+        sumTv.setText(summary);
+        sumTv.setTextColor(mTextSecondary);
+        sumTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f);
+        LinearLayout.LayoutParams sumLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sumLp.topMargin = dp(3);
+        textCol.addView(sumTv, sumLp);
+
+        row.addView(textCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button btn = createStyledButton(buttonText, buttonBg, buttonFg);
+        btn.setOnClickListener(onClick);
+        row.setOnClickListener(onClick);
+        LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        btnLp.setMarginStart(dp(12));
+        row.addView(btn, btnLp);
+
+        card.addView(row);
+        if (showDivider) {
+            addDivider(card);
+        }
+        return new ActionRowViews(row, sumTv);
+    }
+
+    private LinearLayout addSwitchRow(
+            LinearLayout card,
+            String title,
+            String summary,
+            final String key,
+            boolean defaultValue,
+            boolean showDivider) {
+        return addSwitchRow(card, title, summary, key, defaultValue, showDivider, false);
+    }
+
+    private LinearLayout addSwitchRow(
+            LinearLayout card,
+            String title,
+            String summary,
+            final String key,
+            final boolean defaultValue,
+            boolean showDivider,
+            final boolean storeAsInt01) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        int padH = dp(18);
+        int padV = dp(14);
+        row.setPadding(padH, padV, padH, padV);
+        applyRowRipple(row);
+
+        LinearLayout textCol = new LinearLayout(this);
+        textCol.setOrientation(LinearLayout.VERTICAL);
+
+        TextView titleTv = new TextView(this);
+        titleTv.setText(title);
+        titleTv.setTextColor(mTextPrimary);
+        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
+        titleTv.setTypeface(mTypefaceMedium);
         textCol.addView(titleTv);
 
         TextView sumTv = new TextView(this);
@@ -1579,27 +2380,26 @@ public class SettingsActivity extends Activity {
         row.addView(textCol, colLp);
 
         final Switch sw = new Switch(this);
-        boolean currentChecked;
-        if (storeAsInt01) {
-            currentChecked = mPrefs.getInt(key, defaultValue ? 1 : 0) == 1;
-        } else {
-            currentChecked = mPrefs.getBoolean(key, defaultValue);
-        }
+        boolean currentChecked = readSwitchPref(key, defaultValue, storeAsInt01);
         sw.setChecked(currentChecked);
         sw.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             @Override
             public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                if (mSuppressPrefCallbacks) return;
                 if (storeAsInt01) {
                     mPrefs.edit().putInt(key, isChecked ? 1 : 0).commit();
                 } else {
                     mPrefs.edit().putBoolean(key, isChecked).commit();
                 }
                 ModConfig.broadcastChanges(SettingsActivity.this, mPrefs);
-                if (ModConfig.KEY_EXTERNAL_DESKTOP_ENABLED.equals(key)
-                        || ModConfig.KEY_DESKTOP_FILE_BASED.equals(key)
-                        || ModConfig.KEY_EXTERNAL_DESKTOP_FILE_BASED.equals(key)) {
-                    refreshSharedDesktopIconSyncState();
-                }
+                refreshDependentControls();
+            }
+        });
+        mPrefSyncUpdaters.add(new Runnable() {
+            @Override
+            public void run() {
+                boolean want = readSwitchPref(key, defaultValue, storeAsInt01);
+                if (sw.isChecked() != want) sw.setChecked(want);
             }
         });
         row.addView(sw);
@@ -1607,6 +2407,7 @@ public class SettingsActivity extends Activity {
         row.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
+                if (!sw.isEnabled()) return;
                 sw.setChecked(!sw.isChecked());
             }
         });
@@ -1615,6 +2416,14 @@ public class SettingsActivity extends Activity {
         if (showDivider) {
             addDivider(card);
         }
+        return row;
+    }
+
+    private boolean readSwitchPref(String key, boolean defaultValue, boolean storeAsInt01) {
+        if (storeAsInt01) {
+            return mPrefs.getInt(key, defaultValue ? 1 : 0) == 1;
+        }
+        return mPrefs.getBoolean(key, defaultValue);
     }
 
     private SeekBarRowHandle addSeekBarRow(
@@ -1643,13 +2452,12 @@ public class SettingsActivity extends Activity {
         titleTv.setText(title);
         titleTv.setTextColor(mTextPrimary);
         titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
-        titleTv.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        titleTv.setTypeface(mTypefaceMedium);
         headerRow.addView(titleTv, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        final int clampedDefault = Math.max(minVal, Math.min(maxVal, defaultVal));
-        int curVal = mPrefs.getInt(key, clampedDefault);
-        curVal = Math.max(minVal, Math.min(maxVal, curVal));
+        final int clampedDefault = clampInt(defaultVal, minVal, maxVal);
+        int curVal = clampInt(mPrefs.getInt(key, clampedDefault), minVal, maxVal);
         final boolean usingSystemDefault = allowReset && !mPrefs.contains(key);
 
         final boolean signed = minVal < 0;
@@ -1659,7 +2467,7 @@ public class SettingsActivity extends Activity {
                 : formatSeekBarValue(curVal, signed, unitSuffix));
         valTv.setTextColor(accentColor);
         valTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        valTv.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        valTv.setTypeface(mTypefaceBold);
         valTv.setPadding(dp(9), dp(3), dp(9), dp(3));
         GradientDrawable valBg = new GradientDrawable();
         valBg.setColor(Color.argb(mIsDark ? 36 : 22,
@@ -1672,6 +2480,24 @@ public class SettingsActivity extends Activity {
         sb.setMax(maxVal - minVal);
         sb.setProgress(curVal - minVal);
 
+        final Runnable commitSeekValue = new Runnable() {
+            @Override
+            public void run() {
+                mPendingSeekSaves.remove(key);
+                int v = minVal + sb.getProgress();
+                mPrefs.edit().putInt(key, v).commit();
+                valTv.setText(formatSeekBarValue(v, signed, unitSuffix));
+                ModConfig.broadcastChanges(SettingsActivity.this, mPrefs);
+                if (ModConfig.KEY_DESKTOP_ICON_SCALE.equals(key)
+                        || ModConfig.KEY_EXTERNAL_DESKTOP_ICON_SCALE.equals(key)) {
+                    refreshSharedDesktopIconSyncState();
+                } else if (ModConfig.KEY_INTERNAL_DEX_DPI_SCALE.equals(key)
+                        || ModConfig.KEY_EXTERNAL_DEX_DPI_SCALE.equals(key)) {
+                    refreshHeroAndDiagnostics();
+                }
+            }
+        };
+
         TextView resetChipRef = null;
         if (allowReset) {
             TextView resetChip = new TextView(this);
@@ -1683,20 +2509,30 @@ public class SettingsActivity extends Activity {
             GradientDrawable chipBg = new GradientDrawable();
             chipBg.setColor(mIsDark ? Color.argb(34, 255, 255, 255) : Color.argb(18, 0, 0, 0));
             chipBg.setCornerRadius(dp(99));
-            resetChip.setBackground(chipBg);
+            applyRippleBackground(resetChip, chipBg, mRippleColor, dp(99));
             LinearLayout.LayoutParams chipLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             chipLp.setMarginStart(dp(8));
             resetChip.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
+                    Runnable pending = mPendingSeekSaves.remove(key);
+                    if (pending != null) mUiHandler.removeCallbacks(pending);
                     mPrefs.edit().remove(key).commit();
-                    sb.setProgress(clampedDefault - minVal);
-                    valTv.setText("Default (" + formatSeekBarValue(clampedDefault, signed, unitSuffix) + ")");
+                    mSuppressPrefCallbacks = true;
+                    try {
+                        sb.setProgress(clampedDefault - minVal);
+                        valTv.setText("Default (" + formatSeekBarValue(clampedDefault, signed, unitSuffix) + ")");
+                    } finally {
+                        mSuppressPrefCallbacks = false;
+                    }
                     ModConfig.broadcastChanges(SettingsActivity.this, mPrefs);
                     if (ModConfig.KEY_DESKTOP_ICON_SCALE.equals(key)
                             || ModConfig.KEY_EXTERNAL_DESKTOP_ICON_SCALE.equals(key)) {
                         refreshSharedDesktopIconSyncState();
+                    } else if (ModConfig.KEY_INTERNAL_DEX_DPI_SCALE.equals(key)
+                            || ModConfig.KEY_EXTERNAL_DEX_DPI_SCALE.equals(key)) {
+                        refreshHeroAndDiagnostics();
                     }
                 }
             });
@@ -1719,26 +2555,35 @@ public class SettingsActivity extends Activity {
         sb.setThumbTintList(accentTint);
         sb.setProgressTintList(accentTint);
         sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            private boolean mTouchTracking = false;
+
             @Override
             public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if (mSuppressPrefCallbacks) return;
                 if (!fromUser && allowReset && !mPrefs.contains(key)) return;
                 int v = minVal + progress;
                 valTv.setText(formatSeekBarValue(v, signed, unitSuffix));
+                // Keyboard arrows & accessibility actions never invoke onStopTrackingTouch,
+                // so schedule a debounced save when the user changes progress without touch drag.
+                if (fromUser && !mTouchTracking) {
+                    mUiHandler.removeCallbacks(commitSeekValue);
+                    mPendingSeekSaves.put(key, commitSeekValue);
+                    mUiHandler.postDelayed(commitSeekValue, SEEKBAR_DEBOUNCE_MS);
+                }
             }
 
             @Override
-            public void onStartTrackingTouch(SeekBar seekBar) {}
+            public void onStartTrackingTouch(SeekBar seekBar) {
+                mTouchTracking = true;
+                Runnable pending = mPendingSeekSaves.remove(key);
+                if (pending != null) mUiHandler.removeCallbacks(pending);
+            }
 
             @Override
             public void onStopTrackingTouch(SeekBar seekBar) {
-                int v = minVal + seekBar.getProgress();
-                mPrefs.edit().putInt(key, v).commit();
-                valTv.setText(formatSeekBarValue(v, signed, unitSuffix));
-                ModConfig.broadcastChanges(SettingsActivity.this, mPrefs);
-                if (ModConfig.KEY_DESKTOP_ICON_SCALE.equals(key)
-                        || ModConfig.KEY_EXTERNAL_DESKTOP_ICON_SCALE.equals(key)) {
-                    refreshSharedDesktopIconSyncState();
-                }
+                mTouchTracking = false;
+                mUiHandler.removeCallbacks(commitSeekValue);
+                commitSeekValue.run();
             }
         });
         container.addView(sb);
@@ -1760,16 +2605,21 @@ public class SettingsActivity extends Activity {
         return value + unitSuffix;
     }
 
-    private void addFolderPathRow(
+    private LinearLayout addFolderPathRow(
             LinearLayout card,
             final String title,
             final String key,
             final String defaultPath,
+            final boolean external,
             final int accentColor) {
         LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setOrientation(LinearLayout.VERTICAL);
         row.setPadding(dp(18), dp(14), dp(18), dp(14));
+        applyRowRipple(row);
+
+        LinearLayout topLine = new LinearLayout(this);
+        topLine.setOrientation(mIsCompact ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
+        topLine.setGravity(mIsCompact ? Gravity.START : Gravity.CENTER_VERTICAL);
 
         LinearLayout textCol = new LinearLayout(this);
         textCol.setOrientation(LinearLayout.VERTICAL);
@@ -1778,7 +2628,7 @@ public class SettingsActivity extends Activity {
         titleTv.setText(title);
         titleTv.setTextColor(mTextPrimary);
         titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
-        titleTv.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        titleTv.setTypeface(mTypefaceMedium);
         textCol.addView(titleTv);
 
         final TextView pathTv = new TextView(this);
@@ -1794,65 +2644,264 @@ public class SettingsActivity extends Activity {
         pathLp.topMargin = dp(2);
         textCol.addView(pathTv, pathLp);
 
-        row.addView(textCol, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        final TextView statusTv = new TextView(this);
+        statusTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.8f);
+        statusTv.setTextColor(mTextSecondary);
+        LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        statusLp.topMargin = dp(3);
+        textCol.addView(statusTv, statusLp);
 
-        Button changeBtn = createStyledButton("Change", mSurfaceElevated, mTextPrimary);
-        View.OnClickListener openPicker = new View.OnClickListener() {
+        topLine.addView(textCol, mIsCompact
+                ? new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                : new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        LinearLayout btnBar = new LinearLayout(this);
+        btnBar.setOrientation(LinearLayout.HORIZONTAL);
+        btnBar.setGravity(Gravity.CENTER_VERTICAL);
+
+        final Button grantBtn = createStyledButton("Grant Access",
+                mIsDark ? Color.rgb(66, 48, 22) : Color.rgb(254, 243, 199),
+                COLOR_EXTERNAL);
+        grantBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                final EditText input = new EditText(SettingsActivity.this);
-                String cur = mPrefs.getString(key, defaultPath);
-                input.setText(cur != null ? cur : defaultPath);
-                input.setSingleLine(true);
-                input.setSelection(input.getText().length());
+                requestAllFilesAccess();
+            }
+        });
+        LinearLayout.LayoutParams grantLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        grantLp.setMarginEnd(dp(8));
+        btnBar.addView(grantBtn, grantLp);
 
-                LinearLayout wrap = new LinearLayout(SettingsActivity.this);
-                wrap.setOrientation(LinearLayout.VERTICAL);
-                wrap.setPadding(dp(20), dp(10), dp(20), dp(4));
-                wrap.addView(input);
+        Button browseBtn = createStyledButton("Browse", accentColor, Color.WHITE);
+        browseBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                launchFolderTreePicker(external);
+            }
+        });
+        LinearLayout.LayoutParams browseLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        browseLp.setMarginEnd(dp(8));
+        btnBar.addView(browseBtn, browseLp);
 
-                new AlertDialog.Builder(SettingsActivity.this)
-                        .setTitle(title)
-                        .setMessage("Enter the folder path used when File-Based Desktop is enabled (e.g. /storage/emulated/0/Desktop).")
-                        .setView(wrap)
-                        .setPositiveButton("Save", new DialogInterface.OnClickListener() {
-                            @Override
-                            public void onClick(DialogInterface dialog, int which) {
-                                String raw = input.getText().toString().trim();
-                                while (raw.length() > 1 && raw.endsWith("/")) {
-                                    raw = raw.substring(0, raw.length() - 1);
-                                }
-                                if (raw.isEmpty()) {
-                                    raw = defaultPath;
-                                }
-                                mPrefs.edit().putString(key, raw).commit();
-                                pathTv.setText(raw);
-                                ModConfig.broadcastChanges(SettingsActivity.this, mPrefs);
-                                refreshSharedDesktopIconSyncState();
-                            }
-                        })
-                        .setNeutralButton("Reset Default", new DialogInterface.OnClickListener() {
-                            @Override
-                            public void onClick(DialogInterface dialog, int which) {
-                                mPrefs.edit().remove(key).commit();
-                                pathTv.setText(defaultPath);
-                                ModConfig.broadcastChanges(SettingsActivity.this, mPrefs);
-                                refreshSharedDesktopIconSyncState();
-                            }
-                        })
-                        .setNegativeButton("Cancel", null)
-                        .show();
+        Button editBtn = createStyledButton("Edit", mSurfaceElevated, mTextPrimary);
+        View.OnClickListener openManualDialog = new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showEditFolderPathDialog(title, key, defaultPath, external);
             }
         };
-        changeBtn.setOnClickListener(openPicker);
-        row.setOnClickListener(openPicker);
+        editBtn.setOnClickListener(openManualDialog);
+        row.setOnClickListener(openManualDialog);
+        btnBar.addView(editBtn);
 
-        LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        btnLp.setMarginStart(dp(12));
-        row.addView(changeBtn, btnLp);
+        if (mIsCompact) {
+            barLp.topMargin = dp(10);
+        } else {
+            barLp.setMarginStart(dp(12));
+        }
+        topLine.addView(btnBar, barLp);
+        row.addView(topLine);
         card.addView(row);
+
+        FolderPathHandle handle = new FolderPathHandle(key, defaultPath, pathTv, statusTv, grantBtn);
+        if (external) {
+            mExternalFolderHandle = handle;
+        } else {
+            mInternalFolderHandle = handle;
+        }
+        return row;
+    }
+
+    private void refreshFolderStatus(FolderPathHandle handle) {
+        if (handle == null) return;
+        String current = mPrefs.getString(handle.key, handle.defaultPath);
+        if (current == null || current.trim().isEmpty()) {
+            current = handle.defaultPath;
+        }
+        handle.pathTv.setText(current);
+
+        boolean hasAllFiles = false;
+        try {
+            hasAllFiles = Environment.isExternalStorageManager();
+        } catch (Throwable ignored) {}
+
+        handle.grantBtn.setVisibility(hasAllFiles ? View.GONE : View.VISIBLE);
+        if (!hasAllFiles) {
+            handle.statusTv.setText("All Files Access not granted — File-Based Desktop needs storage permission");
+            handle.statusTv.setTextColor(COLOR_EXTERNAL);
+            return;
+        }
+
+        String err = ModConfig.validateDesktopFolderPath(current);
+        if (err != null) {
+            handle.statusTv.setText(err);
+            handle.statusTv.setTextColor(mIsDark ? Color.rgb(252, 165, 165) : Color.rgb(185, 28, 28));
+            return;
+        }
+
+        File dir = new File(ModConfig.normalizeDesktopFolderPath(current));
+        if (!dir.exists()) {
+            handle.statusTv.setText("Will be created automatically when File-Based Desktop runs");
+            handle.statusTv.setTextColor(mTextSecondary);
+        } else if (dir.isDirectory()) {
+            String[] names = dir.list();
+            int count = 0;
+            if (names != null) {
+                for (String n : names) {
+                    if (n != null && !n.startsWith(".dexplus_")) count++;
+                }
+            }
+            handle.statusTv.setText("Folder ready · " + count + " item" + (count == 1 ? "" : "s"));
+            handle.statusTv.setTextColor(COLOR_INTERNAL);
+        } else {
+            handle.statusTv.setText("Invalid: path points to an existing file");
+            handle.statusTv.setTextColor(mIsDark ? Color.rgb(252, 165, 165) : Color.rgb(185, 28, 28));
+        }
+    }
+
+    private void requestAllFilesAccess() {
+        try {
+            Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
+            intent.setData(Uri.parse("package:" + getPackageName()));
+            startActivity(intent);
+        } catch (Throwable ignored) {
+            try {
+                startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+            } catch (Throwable t) {
+                Toast.makeText(this, "Open Android Settings → Apps → DeX+ to grant All Files Access",
+                        Toast.LENGTH_LONG).show();
+            }
+        }
+    }
+
+    private void launchFolderTreePicker(boolean external) {
+        try {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            startActivityForResult(intent, external ? REQ_PICK_FOLDER_EXT : REQ_PICK_FOLDER_INT);
+        } catch (Throwable t) {
+            Toast.makeText(this, "No folder picker available — use Edit to enter a path",
+                    Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void handlePickedFolderTreeUri(Uri treeUri, boolean external) {
+        String resolved = resolveTreeUriToPath(treeUri);
+        if (resolved == null) {
+            Toast.makeText(this,
+                    "Please choose a subfolder on Internal Storage or enter the path manually",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        String err = ModConfig.validateDesktopFolderPath(resolved);
+        if (err != null) {
+            Toast.makeText(this, err, Toast.LENGTH_LONG).show();
+            return;
+        }
+        String normalized = ModConfig.normalizeDesktopFolderPath(resolved);
+        String key = external
+                ? ModConfig.KEY_EXTERNAL_DESKTOP_FOLDER_PATH
+                : ModConfig.KEY_DESKTOP_FOLDER_PATH;
+        mPrefs.edit().putString(key, normalized).commit();
+        ModConfig.broadcastChanges(this, mPrefs);
+        refreshFolderStatus(external ? mExternalFolderHandle : mInternalFolderHandle);
+        refreshSharedDesktopIconSyncState();
+        Toast.makeText(this, "Desktop folder set to " + normalized, Toast.LENGTH_SHORT).show();
+    }
+
+    private static String resolveTreeUriToPath(Uri treeUri) {
+        if (treeUri == null) return null;
+        try {
+            String docId = DocumentsContract.getTreeDocumentId(treeUri);
+            if (docId == null || docId.isEmpty()) return null;
+            int colon = docId.indexOf(':');
+            if (colon < 0) return null;
+            String volume = docId.substring(0, colon);
+            String rel = docId.substring(colon + 1);
+            while (rel.startsWith("/")) rel = rel.substring(1);
+
+            File extRoot = Environment.getExternalStorageDirectory();
+            String rootPath = extRoot != null ? extRoot.getAbsolutePath() : "/storage/emulated/0";
+            if ("primary".equalsIgnoreCase(volume)) {
+                return rel.isEmpty() ? rootPath : (rootPath + "/" + rel);
+            }
+            if ("home".equalsIgnoreCase(volume)) {
+                return rel.isEmpty() ? (rootPath + "/Documents") : (rootPath + "/Documents/" + rel);
+            }
+            File storageDir = new File("/storage/" + volume);
+            if (storageDir.exists() && storageDir.isDirectory()) {
+                return rel.isEmpty() ? storageDir.getAbsolutePath() : (storageDir.getAbsolutePath() + "/" + rel);
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private void showEditFolderPathDialog(
+            final String title,
+            final String key,
+            final String defaultPath,
+            final boolean external) {
+        final EditText input = new EditText(this);
+        String cur = mPrefs.getString(key, defaultPath);
+        input.setText(cur != null ? cur : defaultPath);
+        input.setSingleLine(true);
+        input.setSelection(input.getText().length());
+
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setPadding(dp(20), dp(10), dp(20), dp(4));
+        wrap.addView(input);
+
+        final AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setMessage("Enter the folder path used when File-Based Desktop is enabled (e.g. " + defaultPath + ").")
+                .setView(wrap)
+                .setPositiveButton("Save", null)
+                .setNeutralButton("Reset Default", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int which) {
+                        mPrefs.edit().remove(key).commit();
+                        ModConfig.broadcastChanges(SettingsActivity.this, mPrefs);
+                        refreshFolderStatus(external ? mExternalFolderHandle : mInternalFolderHandle);
+                        refreshSharedDesktopIconSyncState();
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .create();
+
+        dialog.setOnShowListener(new DialogInterface.OnShowListener() {
+            @Override
+            public void onShow(DialogInterface d) {
+                Button saveBtn = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+                if (saveBtn == null) return;
+                saveBtn.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        String raw = input.getText().toString().trim();
+                        if (raw.isEmpty()) {
+                            raw = defaultPath;
+                        }
+                        String err = ModConfig.validateDesktopFolderPath(raw);
+                        if (err != null) {
+                            Toast.makeText(SettingsActivity.this, err, Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                        String normalized = ModConfig.normalizeDesktopFolderPath(raw);
+                        mPrefs.edit().putString(key, normalized).commit();
+                        ModConfig.broadcastChanges(SettingsActivity.this, mPrefs);
+                        refreshFolderStatus(external ? mExternalFolderHandle : mInternalFolderHandle);
+                        refreshSharedDesktopIconSyncState();
+                        dialog.dismiss();
+                    }
+                });
+            }
+        });
+        dialog.show();
     }
 
     private void addNewFileTypesSection(LinearLayout card, final boolean external, final int accentColor) {
@@ -1860,8 +2909,8 @@ public class SettingsActivity extends Activity {
                 ? ModConfig.KEY_EXTERNAL_DESKTOP_NEW_FILE_TYPES
                 : ModConfig.KEY_DESKTOP_NEW_FILE_TYPES;
         LinearLayout headerRow = new LinearLayout(this);
-        headerRow.setOrientation(LinearLayout.HORIZONTAL);
-        headerRow.setGravity(Gravity.CENTER_VERTICAL);
+        headerRow.setOrientation(mIsCompact ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
+        headerRow.setGravity(mIsCompact ? Gravity.START : Gravity.CENTER_VERTICAL);
         headerRow.setPadding(dp(18), dp(14), dp(18), dp(14));
 
         LinearLayout textCol = new LinearLayout(this);
@@ -1871,7 +2920,7 @@ public class SettingsActivity extends Activity {
         titleTv.setText("Custom \"New\" File Types");
         titleTv.setTextColor(mTextPrimary);
         titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
-        titleTv.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        titleTv.setTypeface(mTypefaceMedium);
         textCol.addView(titleTv);
 
         TextView sumTv = new TextView(this);
@@ -1883,8 +2932,9 @@ public class SettingsActivity extends Activity {
         sumLp.topMargin = dp(2);
         textCol.addView(sumTv, sumLp);
 
-        headerRow.addView(textCol, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        headerRow.addView(textCol, mIsCompact
+                ? new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                : new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         final LinearLayout listContainer = new LinearLayout(this);
         listContainer.setOrientation(LinearLayout.VERTICAL);
@@ -1897,6 +2947,10 @@ public class SettingsActivity extends Activity {
             }
         };
 
+        LinearLayout btnBar = new LinearLayout(this);
+        btnBar.setOrientation(LinearLayout.HORIZONTAL);
+        btnBar.setGravity(Gravity.CENTER_VERTICAL);
+
         Button resetBtn = createStyledButton("Reset", mSurfaceElevated, mTextPrimary);
         resetBtn.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -1906,10 +2960,7 @@ public class SettingsActivity extends Activity {
                 refreshHolder[0].run();
             }
         });
-        LinearLayout.LayoutParams resetLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        resetLp.setMarginStart(dp(10));
-        headerRow.addView(resetBtn, resetLp);
+        btnBar.addView(resetBtn);
 
         Button addBtn = createStyledButton("Add Type", accentColor, Color.WHITE);
         addBtn.setOnClickListener(new View.OnClickListener() {
@@ -1921,7 +2972,16 @@ public class SettingsActivity extends Activity {
         LinearLayout.LayoutParams addLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         addLp.setMarginStart(dp(8));
-        headerRow.addView(addBtn, addLp);
+        btnBar.addView(addBtn, addLp);
+
+        LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        if (mIsCompact) {
+            barLp.topMargin = dp(10);
+        } else {
+            barLp.setMarginStart(dp(10));
+        }
+        headerRow.addView(btnBar, barLp);
 
         card.addView(headerRow);
         card.addView(listContainer);
@@ -1978,7 +3038,7 @@ public class SettingsActivity extends Activity {
             titleTv.setText(entry.displayTitle());
             titleTv.setTextColor(mTextPrimary);
             titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
-            titleTv.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            titleTv.setTypeface(mTypefaceMedium);
             textCol.addView(titleTv);
 
             TextView subTv = new TextView(this);
@@ -2098,155 +3158,32 @@ public class SettingsActivity extends Activity {
     /** Samsung's freeform corner size, in dp, so the slider starts on the current look. */
     private int systemCornerDp() {
         int px = 0;
-        String[] names = new String[] {"mw_desktop_external_display_corner_radius", "freeform_rounded_corner_radius"};
-        for (int i = 0; i < names.length; i++) {
+        String[] names = new String[]{
+                "mw_desktop_external_display_corner_radius",
+                "freeform_rounded_corner_radius"
+        };
+        for (String name : names) {
             try {
-                int id = getResources().getIdentifier(names[i], "dimen", "android");
+                int id = getResources().getIdentifier(name, "dimen", "android");
                 if (id != 0) {
                     px = getResources().getDimensionPixelSize(id);
-                    if (px > 0) {
-                        break;
-                    }
+                    if (px > 0) break;
                 }
             } catch (Throwable ignored) {}
-        }
-        if (px <= 0) {
-            int[] fallbackIds = new int[] {0x01050305, 0x010501e9};
-            for (int id : fallbackIds) {
-                try {
-                    px = getResources().getDimensionPixelSize(id);
-                    if (px > 0) {
-                        break;
-                    }
-                } catch (Throwable ignored) {}
-            }
         }
         float density = getResources().getDisplayMetrics().density;
         if (px <= 0 || density <= 0f) {
             return 16;
         }
-        int value = Math.round(px / density);
-        if (value < 0) return 0;
-        if (value > 48) return 48;
-        return value;
+        return clampInt(Math.round(px / density), 0, 48);
+    }
+
+    private static int clampInt(int value, int min, int max) {
+        return Math.max(min, Math.min(max, value));
     }
 
     private int dp(float dp) {
         return Math.round(TypedValue.applyDimension(
                 TypedValue.COMPLEX_UNIT_DIP, dp, getResources().getDisplayMetrics()));
-    }
-
-    /** Minimalist vector-style geometric icons drawn on Canvas for the navigation rail. */
-    private static final class NavIconView extends View {
-        private final int mKind;
-        private final Paint mStroke = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint mFill = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final RectF mRect = new RectF();
-
-        NavIconView(Context context, int kind) {
-            super(context);
-            mKind = kind;
-            mStroke.setStyle(Paint.Style.STROKE);
-            mStroke.setStrokeCap(Paint.Cap.ROUND);
-            mStroke.setStrokeJoin(Paint.Join.ROUND);
-            mFill.setStyle(Paint.Style.FILL);
-            setIconColor(Color.GRAY);
-        }
-
-        void setIconColor(int color) {
-            mStroke.setColor(color);
-            mFill.setColor(color);
-            invalidate();
-        }
-
-        @Override
-        protected void onDraw(Canvas c) {
-            float w = getWidth();
-            float h = getHeight();
-            if (w <= 0 || h <= 0) return;
-            float s = Math.min(w, h);
-            float sw = Math.max(1.6f, s * 0.1f);
-            mStroke.setStrokeWidth(sw);
-            float p = sw * 1.1f;
-            float r = s * 0.14f;
-
-            switch (mKind) {
-                case ICON_OVERVIEW: {
-                    float mid = s * 0.5f;
-                    float gap = s * 0.08f;
-                    mRect.set(p, p, mid - gap, mid - gap);
-                    c.drawRoundRect(mRect, r * 0.7f, r * 0.7f, mStroke);
-                    mRect.set(mid + gap, p, s - p, mid - gap);
-                    c.drawRoundRect(mRect, r * 0.7f, r * 0.7f, mStroke);
-                    mRect.set(p, mid + gap, mid - gap, s - p);
-                    c.drawRoundRect(mRect, r * 0.7f, r * 0.7f, mStroke);
-                    mRect.set(mid + gap, mid + gap, s - p, s - p);
-                    c.drawRoundRect(mRect, r * 0.7f, r * 0.7f, mFill);
-                    break;
-                }
-                case ICON_WINDOWS: {
-                    mRect.set(p, p + s * 0.06f, s - p, s - p - s * 0.06f);
-                    c.drawRoundRect(mRect, r, r, mStroke);
-                    float barY = p + s * 0.28f;
-                    c.drawLine(p, barY, s - p, barY, mStroke);
-                    break;
-                }
-                case ICON_INT_TASKBAR: {
-                    mRect.set(p, p + s * 0.06f, s - p, s - p - s * 0.06f);
-                    c.drawRoundRect(mRect, r, r, mStroke);
-                    float tbTop = s - p - s * 0.26f;
-                    mRect.set(p + sw, tbTop, s - p - sw, s - p - s * 0.06f - sw * 0.5f);
-                    c.drawRoundRect(mRect, r * 0.4f, r * 0.4f, mFill);
-                    break;
-                }
-                case ICON_INT_DESKTOP: {
-                    mRect.set(p, p + s * 0.06f, s - p, s - p - s * 0.06f);
-                    c.drawRoundRect(mRect, r, r, mStroke);
-                    float dot = s * 0.075f;
-                    c.drawCircle(s * 0.32f, s * 0.36f, dot, mFill);
-                    c.drawCircle(s * 0.32f, s * 0.62f, dot, mFill);
-                    c.drawCircle(s * 0.58f, s * 0.36f, dot, mFill);
-                    break;
-                }
-                case ICON_INT_DPI: {
-                    mRect.set(p, p + s * 0.06f, s - p, s - p - s * 0.06f);
-                    c.drawRoundRect(mRect, r, r, mStroke);
-                    c.drawLine(s * 0.32f, s * 0.66f, s * 0.68f, s * 0.34f, mStroke);
-                    c.drawLine(s * 0.52f, s * 0.34f, s * 0.68f, s * 0.34f, mStroke);
-                    c.drawLine(s * 0.68f, s * 0.34f, s * 0.68f, s * 0.50f, mStroke);
-                    break;
-                }
-                case ICON_EXT_TASKBAR: {
-                    mRect.set(p, p, s - p, s * 0.74f);
-                    c.drawRoundRect(mRect, r, r, mStroke);
-                    c.drawLine(s * 0.34f, s - p, s * 0.66f, s - p, mStroke);
-                    c.drawLine(s * 0.5f, s * 0.74f, s * 0.5f, s - p, mStroke);
-                    mRect.set(p + sw, s * 0.56f, s - p - sw, s * 0.70f);
-                    c.drawRoundRect(mRect, r * 0.3f, r * 0.3f, mFill);
-                    break;
-                }
-                case ICON_EXT_DESKTOP: {
-                    mRect.set(p, p, s - p, s * 0.74f);
-                    c.drawRoundRect(mRect, r, r, mStroke);
-                    c.drawLine(s * 0.34f, s - p, s * 0.66f, s - p, mStroke);
-                    c.drawLine(s * 0.5f, s * 0.74f, s * 0.5f, s - p, mStroke);
-                    float dot = s * 0.07f;
-                    c.drawCircle(s * 0.34f, s * 0.30f, dot, mFill);
-                    c.drawCircle(s * 0.34f, s * 0.52f, dot, mFill);
-                    c.drawCircle(s * 0.58f, s * 0.30f, dot, mFill);
-                    break;
-                }
-                case ICON_EXT_DPI: {
-                    mRect.set(p, p, s - p, s * 0.74f);
-                    c.drawRoundRect(mRect, r, r, mStroke);
-                    c.drawLine(s * 0.34f, s - p, s * 0.66f, s - p, mStroke);
-                    c.drawLine(s * 0.5f, s * 0.74f, s * 0.5f, s - p, mStroke);
-                    c.drawLine(s * 0.34f, s * 0.54f, s * 0.66f, s * 0.24f, mStroke);
-                    c.drawLine(s * 0.50f, s * 0.24f, s * 0.66f, s * 0.24f, mStroke);
-                    c.drawLine(s * 0.66f, s * 0.24f, s * 0.66f, s * 0.40f, mStroke);
-                    break;
-                }
-            }
-        }
     }
 }

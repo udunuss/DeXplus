@@ -24,11 +24,10 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  */
 public final class HoneyboardHook {
     private static final String PHYSICAL_TOOLBAR = "SETTINGS_PHYSICAL_KEYBOARD_TOOLBAR";
-    private static final String EFFECTS_KEY = "externaldex_effects";
     private static volatile boolean effectsWatching = false;
     private static volatile boolean cachedEffectsActive = false;
-    private static boolean loggedToolbar = false;
-    private static boolean loggedMouseFix = false;
+    private static volatile boolean loggedToolbar = false;
+    private static volatile boolean loggedMouseFix = false;
 
     private HoneyboardHook() {}
 
@@ -54,7 +53,6 @@ public final class HoneyboardHook {
                     }
                 }
             });
-            XposedBridge.log(ModConfig.TAG + ": physical toolbar hook 1");
         } catch (Throwable t) {
             XposedBridge.log(ModConfig.TAG + ": could not hook physical toolbar: " + t);
         }
@@ -111,10 +109,10 @@ public final class HoneyboardHook {
             if (effectsWatching) return;
             final Context appCtx = context.getApplicationContext() != null
                     ? context.getApplicationContext() : context;
-            cachedEffectsActive = readEffects(appCtx);
             try {
+                // Register observer BEFORE reading initial value to eliminate TOCTOU race.
                 appCtx.getContentResolver().registerContentObserver(
-                        Settings.Global.getUriFor(EFFECTS_KEY),
+                        Settings.Global.getUriFor(ModConfig.EFFECTS_KEY),
                         false,
                         new ContentObserver(new Handler(Looper.getMainLooper())) {
                             @Override
@@ -122,14 +120,17 @@ public final class HoneyboardHook {
                                 cachedEffectsActive = readEffects(appCtx);
                             }
                         });
+                cachedEffectsActive = readEffects(appCtx);
                 effectsWatching = true;
-            } catch (Throwable ignored) {}
+            } catch (Throwable ignored) {
+                cachedEffectsActive = readEffects(appCtx);
+            }
         }
     }
 
     private static boolean readEffects(Context context) {
         try {
-            return Settings.Global.getInt(context.getContentResolver(), EFFECTS_KEY, 0) == 1;
+            return Settings.Global.getInt(context.getContentResolver(), ModConfig.EFFECTS_KEY, 0) == 1;
         } catch (Throwable t) {
             return false;
         }
@@ -137,15 +138,7 @@ public final class HoneyboardHook {
 
     private static Context resolveAppContext() {
         try {
-            Context context = AndroidAppHelper.currentApplication();
-            if (context == null) {
-                Class<?> thread = Class.forName("android.app.ActivityThread");
-                Object app = thread.getMethod("currentApplication").invoke(null);
-                if (app instanceof Context) {
-                    context = (Context) app;
-                }
-            }
-            return context;
+            return AndroidAppHelper.currentApplication();
         } catch (Throwable ignored) {
             return null;
         }

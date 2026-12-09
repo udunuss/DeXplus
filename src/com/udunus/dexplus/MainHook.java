@@ -32,26 +32,58 @@ public final class MainHook implements IXposedHookLoadPackage {
             return;
         }
 
+        // Skip auxiliary :subprocesses (e.g., :edgelighting, :wallpaper, :remote) to avoid
+        // duplicate BroadcastReceiver registrations and unnecessary hooks outside main host processes.
+        if (!"android".equals(lpparam.packageName)
+                && lpparam.processName != null
+                && lpparam.processName.contains(":")) {
+            return;
+        }
+
         switch (lpparam.packageName) {
             case "com.sec.android.app.launcher": {
                 XposedBridge.log(ModConfig.TAG + ": Hooking One UI Home (com.sec.android.app.launcher)");
-                LauncherDexTaskbarHook.install(lpparam);
-                LauncherCustomDesktopHook.init(lpparam);
+                try {
+                    LauncherDexTaskbarHook.install(lpparam);
+                } catch (Throwable t) {
+                    XposedBridge.log(ModConfig.TAG + ": LauncherDexTaskbarHook.install failed: " + t);
+                }
+                try {
+                    LauncherCustomDesktopHook.init(lpparam);
+                } catch (Throwable t) {
+                    XposedBridge.log(ModConfig.TAG + ": LauncherCustomDesktopHook.init failed: " + t);
+                }
                 break;
             }
             case "com.android.systemui": {
-                SystemUIWindowDecorHook.install(lpparam);
-                SystemUIPowerMenuHook.install(lpparam);
+                try {
+                    SystemUIWindowDecorHook.install(lpparam);
+                } catch (Throwable t) {
+                    XposedBridge.log(ModConfig.TAG + ": SystemUIWindowDecorHook.install failed: " + t);
+                }
+                try {
+                    SystemUIPowerMenuHook.install(lpparam);
+                } catch (Throwable t) {
+                    XposedBridge.log(ModConfig.TAG + ": SystemUIPowerMenuHook.install failed: " + t);
+                }
                 break;
             }
             case "com.samsung.android.honeyboard": {
                 XposedBridge.log(ModConfig.TAG + ": Hooking Samsung Honeyboard (com.samsung.android.honeyboard)");
-                HoneyboardHook.install(lpparam);
+                try {
+                    HoneyboardHook.install(lpparam);
+                } catch (Throwable t) {
+                    XposedBridge.log(ModConfig.TAG + ": HoneyboardHook.install failed: " + t);
+                }
                 break;
             }
             case "android": {
                 XposedBridge.log(ModConfig.TAG + ": Hooking System Framework (android)");
-                FrameworkDexHook.init(lpparam);
+                try {
+                    FrameworkDexHook.init(lpparam);
+                } catch (Throwable t) {
+                    XposedBridge.log(ModConfig.TAG + ": FrameworkDexHook.init failed: " + t);
+                }
                 break;
             }
         }

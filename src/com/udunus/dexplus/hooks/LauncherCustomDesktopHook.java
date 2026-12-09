@@ -9,8 +9,8 @@ import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipDescription;
+import android.content.ClipboardManager;
 import android.content.ComponentName;
-import android.content.ContentUris;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.DialogInterface;
@@ -42,9 +42,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.hardware.display.DisplayManager;
 import android.media.MediaMetadataRetriever;
-import android.media.MediaScannerConnection;
 import android.net.Uri;
-import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.FileObserver;
@@ -68,13 +66,11 @@ import android.util.Base64;
 import android.util.DisplayMetrics;
 import android.util.LruCache;
 import android.util.TypedValue;
-import android.webkit.MimeTypeMap;
 import android.view.Display;
 import android.view.DragAndDropPermissions;
 import android.view.DragEvent;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
-import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
@@ -83,23 +79,20 @@ import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
-import android.widget.AdapterView;
-import android.widget.BaseAdapter;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.GridLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
-import android.widget.ListView;
 import android.widget.PopupWindow;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import com.udunus.dexplus.ui.ApkInstallActivity;
 import com.udunus.dexplus.util.ModConfig;
 
 import java.io.BufferedReader;
-import java.io.BufferedWriter;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -107,7 +100,6 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
-import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
 import java.text.DateFormat;
 import java.util.ArrayList;
@@ -123,10 +115,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.CountDownLatch;
+import java.util.WeakHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
 
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
@@ -146,22 +137,35 @@ public final class LauncherCustomDesktopHook {
     private static final String FILE_ENTRY_PREFIX = "file:";
     private static final String CUSTOM_SHORTCUT_DIR = "dexplus_shortcuts";
     private static final String EXTERNAL_CUSTOM_SHORTCUT_DIR = "dexplus_external_shortcuts";
-    private static final String DEXSC_EXT = ".dexsc";
+    private static final String DEXSC_EXT = ModConfig.DEXSC_EXT;
     private static final String URL_EXT = ".url";
     private static final String DOTFILE_INIT = ".dexplus_initialized";
     private static final String DOTFILE_LAYOUT = ".dexplus_layout";
     private static final String DOTFILE_ORDER = ".dexplus_order";
+    private static final int SORT_NAME = 0;
+    private static final int SORT_DATE = 1;
+    private static final int SORT_SIZE = 2;
+    private static final int SORT_TYPE = 3;
     private static final ExecutorService sThumbExecutor = Executors.newFixedThreadPool(2);
     private static final ExecutorService sExternalMoveExecutor = Executors.newSingleThreadExecutor();
     private static final ExecutorService sDesktopLoadExecutor = Executors.newSingleThreadExecutor();
+    private static final ExecutorService sFileOpExecutor = Executors.newSingleThreadExecutor();
     private static final Handler sMainHandler = new Handler(Looper.getMainLooper());
-    private static final Object FILE_DESKTOP_IO_LOCK = new Object();
+    private static final Object FILE_DESKTOP_IO_LOCK = DesktopFileOps.FILE_DESKTOP_IO_LOCK;
     private static final LruCache<String, Bitmap> sThumbCache = new LruCache<>(64);
     private static final LruCache<String, Bitmap> sFileTypeIconCache = new LruCache<>(64);
     private static final LruCache<String, CachedDexscData> sDexscCache = new LruCache<>(256);
     private static final LruCache<String, CachedAppEntry> sPrefsAppCache = new LruCache<>(128);
     private static volatile Bitmap sFolderIconBitmap;
+    private static volatile Bitmap sShortcutBadgeBitmap;
+    private static volatile boolean sInstalled;
 
+    private static final List<File> sClipboardFiles = new ArrayList<File>();
+    private static final List<String> sClipboardSourceKeys = new ArrayList<String>();
+    private static volatile boolean sClipboardCut = false;
+
+    private static final Map<View, Integer> ORIGINAL_WS_CHILD_VIS =
+            Collections.synchronizedMap(new WeakHashMap<View, Integer>());
     private static volatile FrameLayout sActiveDesktopContainer;
     private static volatile ViewGroup sActiveWorkspaceContainer;
     private static final Map<Integer, ViewGroup> sWorkspaceByDisplay =
@@ -178,6 +182,8 @@ public final class LauncherCustomDesktopHook {
     private static volatile int sLastExternalViewHeight;
 
     public static void init(final XC_LoadPackage.LoadPackageParam lpparam) {
+        if (sInstalled) return;
+        sInstalled = true;
         final ClassLoader cl = lpparam.classLoader;
         LauncherClassResolver.resolve(lpparam.appInfo);
 
@@ -189,14 +195,14 @@ public final class LauncherCustomDesktopHook {
         LauncherDexTaskbarHook.setDexStateListener(new Runnable() {
             @Override
             public void run() {
-                syncDesktopVisibilityOnMainThread();
+                syncDesktopVisibilityOnMainThread(true);
             }
         });
 
         ModConfig.addChangeListener(new Runnable() {
             @Override
             public void run() {
-                syncDesktopVisibilityOnMainThread();
+                syncDesktopVisibilityOnMainThread(true);
             }
         });
     }
@@ -257,6 +263,26 @@ public final class LauncherCustomDesktopHook {
                             ensureDesktopOverlayAttached(wsContainer);
                         }
                         updateWorkspaceAndDesktopVisibility(wsContainer);
+                    } catch (Throwable ignored) {}
+                }
+            });
+
+            XposedBridge.hookAllMethods(wsContainerClass, "onDetachedFromWindow", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        ViewGroup wsContainer = (ViewGroup) param.thisObject;
+                        synchronized (sWorkspaceByDisplay) {
+                            Iterator<Map.Entry<Integer, ViewGroup>> it = sWorkspaceByDisplay.entrySet().iterator();
+                            while (it.hasNext()) {
+                                if (it.next().getValue() == wsContainer) {
+                                    it.remove();
+                                }
+                            }
+                        }
+                        if (sActiveWorkspaceContainer == wsContainer) {
+                            sActiveWorkspaceContainer = null;
+                        }
                     } catch (Throwable ignored) {}
                 }
             });
@@ -435,7 +461,7 @@ public final class LauncherCustomDesktopHook {
                         new XC_MethodHook() {
                             @Override
                             protected void afterHookedMethod(MethodHookParam param) {
-                                syncDesktopVisibilityOnMainThread();
+                                syncDesktopVisibilityOnMainThread(false);
                             }
                         }
                 );
@@ -460,9 +486,6 @@ public final class LauncherCustomDesktopHook {
                         try {
                             View clicked = param.args != null && param.args.length > 0 && param.args[0] instanceof View
                                     ? (View) param.args[0] : null;
-                            if (clicked != null && !LauncherDexTaskbarHook.isBuiltInDisplay(clicked.getContext())) {
-                                return;
-                            }
                             Context ctx = resolveWorkspaceContext(clicked != null ? clicked.getContext() : null);
                             if (!isDedicatedWorkspaceActive(ctx)) return;
 
@@ -546,6 +569,16 @@ public final class LauncherCustomDesktopHook {
     }
 
     private static Context resolveWorkspaceContext(Context candidate) {
+        if (candidate != null) {
+            int dispId = LauncherDexTaskbarHook.getContextDisplayId(candidate);
+            ViewGroup mapped = sWorkspaceByDisplay.get(Integer.valueOf(dispId));
+            if (mapped != null && mapped.getContext() != null) {
+                return mapped.getContext();
+            }
+            if (!LauncherDexTaskbarHook.isBuiltInDisplay(candidate)) {
+                return candidate;
+            }
+        }
         ViewGroup ws = sActiveWorkspaceContainer;
         if (ws != null && ws.getContext() != null) {
             return ws.getContext();
@@ -871,6 +904,10 @@ public final class LauncherCustomDesktopHook {
     }
 
     private static void syncDesktopVisibilityOnMainThread() {
+        syncDesktopVisibilityOnMainThread(true);
+    }
+
+    private static void syncDesktopVisibilityOnMainThread(final boolean forceRebuild) {
         List<ViewGroup> containers = new ArrayList<>();
         synchronized (sWorkspaceByDisplay) {
             containers.addAll(sWorkspaceByDisplay.values());
@@ -890,9 +927,11 @@ public final class LauncherCustomDesktopHook {
                         if (ctx != null && isDedicatedWorkspaceActive(ctx)) {
                             ensureDesktopOverlayAttached(wsContainer);
                         }
-                        updateWorkspaceAndDesktopVisibility(wsContainer);
+                        boolean changed = updateWorkspaceAndDesktopVisibility(wsContainer);
                         View existing = wsContainer.findViewWithTag(TAG_DEX_DESKTOP_VIEW);
-                        if (existing instanceof ClassicDexDesktopView && existing.getVisibility() == View.VISIBLE) {
+                        if (existing instanceof ClassicDexDesktopView
+                                && existing.getVisibility() == View.VISIBLE
+                                && (forceRebuild || changed)) {
                             ClassicDexDesktopView dv = (ClassicDexDesktopView) existing;
                             rebuilt.add(dv);
                             dv.rebuildGridAsync();
@@ -901,6 +940,7 @@ public final class LauncherCustomDesktopHook {
                 }
             });
         }
+        if (!forceRebuild) return;
         List<FrameLayout> desktopViews = new ArrayList<>();
         synchronized (sDesktopByDisplay) {
             desktopViews.addAll(sDesktopByDisplay.values());
@@ -947,10 +987,11 @@ public final class LauncherCustomDesktopHook {
         }
     }
 
-    private static void updateWorkspaceAndDesktopVisibility(ViewGroup wsContainer) {
-        if (wsContainer == null) return;
+    private static boolean updateWorkspaceAndDesktopVisibility(ViewGroup wsContainer) {
+        if (wsContainer == null) return false;
         Context ctx = wsContainer.getContext();
         boolean showCustomDesktop = isDedicatedWorkspaceActive(ctx);
+        boolean changed = false;
 
         for (int i = 0; i < wsContainer.getChildCount(); i++) {
             View child = wsContainer.getChildAt(i);
@@ -958,19 +999,42 @@ public final class LauncherCustomDesktopHook {
                 if (showCustomDesktop) {
                     if (child.getVisibility() != View.VISIBLE) {
                         child.setVisibility(View.VISIBLE);
+                        changed = true;
                         if (child instanceof ClassicDexDesktopView) {
                             ((ClassicDexDesktopView) child).rebuildGridAsync();
                         }
                     }
                     child.bringToFront();
                 } else {
-                    child.setVisibility(View.GONE);
+                    if (child.getVisibility() != View.GONE) {
+                        child.setVisibility(View.GONE);
+                        changed = true;
+                    }
                 }
             } else {
-                // Hide original launcher home workspace shortcuts & page indicator when DeX desktop is active
-                child.setVisibility(showCustomDesktop ? View.INVISIBLE : View.VISIBLE);
+                // Hide original launcher home workspace shortcuts & page indicator when DeX desktop is active,
+                // preserving each child's original visibility so hidden views are not forced visible on exit.
+                if (showCustomDesktop) {
+                    synchronized (ORIGINAL_WS_CHILD_VIS) {
+                        if (!ORIGINAL_WS_CHILD_VIS.containsKey(child)) {
+                            ORIGINAL_WS_CHILD_VIS.put(child, Integer.valueOf(child.getVisibility()));
+                        }
+                    }
+                    if (child.getVisibility() != View.INVISIBLE) {
+                        child.setVisibility(View.INVISIBLE);
+                    }
+                } else {
+                    Integer orig;
+                    synchronized (ORIGINAL_WS_CHILD_VIS) {
+                        orig = ORIGINAL_WS_CHILD_VIS.remove(child);
+                    }
+                    if (orig != null && child.getVisibility() != orig.intValue()) {
+                        child.setVisibility(orig.intValue());
+                    }
+                }
             }
         }
+        return changed;
     }
 
     /**
@@ -1034,6 +1098,8 @@ public final class LauncherCustomDesktopHook {
         private int mMarqueeToolType = MotionEvent.TOOL_TYPE_UNKNOWN;
         private float mMarqueeDownX = 0f;
         private float mMarqueeDownY = 0f;
+        private final RectF mMarqueeBoxRect = new RectF();
+        private final RectF mMarqueeCellRect = new RectF();
         private EditText mInlineRenameEditor = null;
         private DesktopShortcutItem mInlineRenameItem = null;
         private TextView mInlineRenameTargetLabel = null;
@@ -1044,6 +1110,8 @@ public final class LauncherCustomDesktopHook {
         private static final class DragSession {
             final DesktopShortcutItem item;
             final View sourceCell;
+            final int sourceDisplayId;
+            final String sourceFolderPath;
             final List<String> draggedKeys;
             final List<DesktopShortcutItem> draggedItems;
             final Map<String, int[]> startSlots;
@@ -1059,6 +1127,8 @@ public final class LauncherCustomDesktopHook {
             DragSession(
                     DesktopShortcutItem item,
                     View sourceCell,
+                    int sourceDisplayId,
+                    String sourceFolderPath,
                     List<String> draggedKeys,
                     List<DesktopShortcutItem> draggedItems,
                     Map<String, int[]> startSlots,
@@ -1068,6 +1138,8 @@ public final class LauncherCustomDesktopHook {
                     boolean externalFileDrag) {
                 this.item = item;
                 this.sourceCell = sourceCell;
+                this.sourceDisplayId = sourceDisplayId;
+                this.sourceFolderPath = sourceFolderPath != null ? sourceFolderPath : "";
                 this.draggedKeys = draggedKeys;
                 this.draggedItems = draggedItems;
                 this.startSlots = startSlots;
@@ -1179,35 +1251,31 @@ public final class LauncherCustomDesktopHook {
             setLongClickable(true);
             setFocusable(true);
             setFocusableInTouchMode(true);
-            if (Build.VERSION.SDK_INT >= 26) {
-                setDefaultFocusHighlightEnabled(false);
-            }
-            if (Build.VERSION.SDK_INT >= 23) {
-                setContextClickable(true);
-            }
+            setDefaultFocusHighlightEnabled(false);
+            setContextClickable(true);
 
             mScrollView = new ScrollView(context);
             mScrollView.setFillViewport(true);
             mScrollView.setVerticalScrollBarEnabled(false);
             mScrollView.setClickable(true);
             mScrollView.setLongClickable(true);
-            if (Build.VERSION.SDK_INT >= 26) {
-                mScrollView.setDefaultFocusHighlightEnabled(false);
-            }
-            if (Build.VERSION.SDK_INT >= 23) {
-                mScrollView.setContextClickable(true);
-            }
+            mScrollView.setDefaultFocusHighlightEnabled(false);
+            mScrollView.setContextClickable(true);
+            mScrollView.setOnScrollChangeListener(new OnScrollChangeListener() {
+                @Override
+                public void onScrollChange(View v, int scrollX, int scrollY, int oldScrollX, int oldScrollY) {
+                    if (mInlineRenameEditor != null && !mFinishingInlineRename && scrollY != oldScrollY) {
+                        finishInlineRename(true);
+                    }
+                }
+            });
 
             mGridLayout = new GridLayout(context);
             mGridLayout.setOrientation(GridLayout.VERTICAL);
             mGridLayout.setClickable(true);
             mGridLayout.setLongClickable(true);
-            if (Build.VERSION.SDK_INT >= 26) {
-                mGridLayout.setDefaultFocusHighlightEnabled(false);
-            }
-            if (Build.VERSION.SDK_INT >= 23) {
-                mGridLayout.setContextClickable(true);
-            }
+            mGridLayout.setDefaultFocusHighlightEnabled(false);
+            mGridLayout.setContextClickable(true);
             mScrollView.addView(mGridLayout, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
@@ -1259,18 +1327,16 @@ public final class LauncherCustomDesktopHook {
             mGridLayout.setOnClickListener(clearClick);
             mGridLayout.setOnLongClickListener(emptyLongClick);
 
-            if (Build.VERSION.SDK_INT >= 23) {
-                OnContextClickListener emptyContextClick = new OnContextClickListener() {
-                    @Override
-                    public boolean onContextClick(View v) {
-                        handleSecondaryMenuAt(mLastTouchX, mLastTouchY);
-                        return true;
-                    }
-                };
-                setOnContextClickListener(emptyContextClick);
-                mScrollView.setOnContextClickListener(emptyContextClick);
-                mGridLayout.setOnContextClickListener(emptyContextClick);
-            }
+            OnContextClickListener emptyContextClick = new OnContextClickListener() {
+                @Override
+                public boolean onContextClick(View v) {
+                    handleSecondaryMenuAt(mLastTouchX, mLastTouchY);
+                    return true;
+                }
+            };
+            setOnContextClickListener(emptyContextClick);
+            mScrollView.setOnContextClickListener(emptyContextClick);
+            mGridLayout.setOnContextClickListener(emptyContextClick);
 
             OnGenericMotionListener secondaryGenericListener = new OnGenericMotionListener() {
                 @Override
@@ -1288,7 +1354,6 @@ public final class LauncherCustomDesktopHook {
                         return true;
                     }
                     if (action == MotionEvent.ACTION_BUTTON_RELEASE
-                            && Build.VERSION.SDK_INT >= 23
                             && event.getActionButton() == MotionEvent.BUTTON_SECONDARY) {
                         return true;
                     }
@@ -1398,11 +1463,33 @@ public final class LauncherCustomDesktopHook {
             unregisterDesktopCommandReceiver(getContext());
             stopFileObserver();
             mUiHandler.removeCallbacks(mDebouncedFileRefresh);
+            synchronized (sDesktopByDisplay) {
+                Iterator<Map.Entry<Integer, FrameLayout>> it = sDesktopByDisplay.entrySet().iterator();
+                while (it.hasNext()) {
+                    if (it.next().getValue() == this) {
+                        it.remove();
+                    }
+                }
+            }
+            if (sActiveDesktopContainer == this) {
+                sActiveDesktopContainer = null;
+            }
             super.onDetachedFromWindow();
         }
 
+        @Override
+        public void onWindowFocusChanged(boolean hasWindowFocus) {
+            super.onWindowFocusChanged(hasWindowFocus);
+            if (!hasWindowFocus) {
+                mCtrlDown = false;
+                mShiftDown = false;
+                mLastPointerCtrl = false;
+                mLastPointerShift = false;
+            }
+        }
+
         private void syncFileObserver(Context context) {
-            if (context == null || !isFileBasedDesktop(context)) {
+            if (context == null || !isAttachedToWindow() || !isFileBasedDesktop(context)) {
                 stopFileObserver();
                 return;
             }
@@ -1418,11 +1505,25 @@ public final class LauncherCustomDesktopHook {
             stopFileObserver();
             mObservedDesktopPath = path;
             final int mask = FileObserver.CREATE | FileObserver.DELETE
-                    | FileObserver.MOVED_FROM | FileObserver.MOVED_TO | FileObserver.CLOSE_WRITE;
+                    | FileObserver.MOVED_FROM | FileObserver.MOVED_TO | FileObserver.CLOSE_WRITE
+                    | FileObserver.DELETE_SELF | FileObserver.MOVE_SELF;
             try {
-                mDesktopFileObserver = new FileObserver(path, mask) {
+                mDesktopFileObserver = new FileObserver(dir, mask) {
                     @Override
                     public void onEvent(int event, String filePath) {
+                        int ev = event & FileObserver.ALL_EVENTS;
+                        if ((ev & (FileObserver.DELETE_SELF | FileObserver.MOVE_SELF)) != 0) {
+                            mUiHandler.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    stopFileObserver();
+                                    if (isAttachedToWindow()) {
+                                        rebuildGridAsync();
+                                    }
+                                }
+                            });
+                            return;
+                        }
                         if (filePath != null && filePath.startsWith(".")) return;
                         mUiHandler.removeCallbacks(mDebouncedFileRefresh);
                         mUiHandler.postDelayed(mDebouncedFileRefresh, 250L);
@@ -1463,7 +1564,7 @@ public final class LauncherCustomDesktopHook {
         private static boolean isSecondaryButtonEvent(MotionEvent ev) {
             if (ev == null) return false;
             if ((ev.getButtonState() & MotionEvent.BUTTON_SECONDARY) != 0) return true;
-            if (Build.VERSION.SDK_INT >= 23 && ev.getActionMasked() == MotionEvent.ACTION_BUTTON_PRESS) {
+            if (ev.getActionMasked() == MotionEvent.ACTION_BUTTON_PRESS) {
                 return ev.getActionButton() == MotionEvent.BUTTON_SECONDARY;
             }
             return false;
@@ -1553,13 +1654,13 @@ public final class LauncherCustomDesktopHook {
                         }
                     }
                     if (mMarqueeActive) {
-                        RectF box = new RectF(
+                        mMarqueeBoxRect.set(
                                 Math.min(mMarqueeDownX, ev.getX()),
                                 Math.min(mMarqueeDownY, ev.getY()),
                                 Math.max(mMarqueeDownX, ev.getX()),
                                 Math.max(mMarqueeDownY, ev.getY()));
-                        mMarqueeOverlay.setMarqueeRect(box);
-                        updateSelectionFromMarquee(box, isCtrlHeld(ev), isShiftHeld(ev));
+                        mMarqueeOverlay.setMarqueeRect(mMarqueeBoxRect);
+                        updateSelectionFromMarquee(mMarqueeBoxRect, isCtrlHeld(ev), isShiftHeld(ev));
                         return true;
                     }
                 } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
@@ -1587,7 +1688,8 @@ public final class LauncherCustomDesktopHook {
                 float top = cell.getTop() + offsetY;
                 float right = cell.getRight() + offsetX;
                 float bottom = cell.getBottom() + offsetY;
-                if (RectF.intersects(viewBox, new RectF(left, top, right, bottom))) {
+                mMarqueeCellRect.set(left, top, right, bottom);
+                if (RectF.intersects(viewBox, mMarqueeCellRect)) {
                     hitKeys.add(((DesktopShortcutItem) cell.getTag()).storageKey);
                 }
             }
@@ -1641,12 +1743,81 @@ public final class LauncherCustomDesktopHook {
                     return true;
                 }
                 if (action == MotionEvent.ACTION_BUTTON_RELEASE
-                        && Build.VERSION.SDK_INT >= 23
                         && ev.getActionButton() == MotionEvent.BUTTON_SECONDARY) {
                     return true;
                 }
             }
             return super.dispatchGenericMotionEvent(ev);
+        }
+
+        private void navigateGridByKey(int keyCode, boolean extendSelection) {
+            List<View> ordered = getVisuallyOrderedCells();
+            if (ordered.isEmpty()) return;
+            String curKey = mSelectionAnchorKey;
+            if (curKey == null && !mSelectedKeys.isEmpty()) {
+                curKey = mSelectedKeys.iterator().next();
+            }
+            if (curKey == null) {
+                DesktopShortcutItem first = (DesktopShortcutItem) ordered.get(0).getTag();
+                selectSingle(first.storageKey);
+                ensureCellVisible(ordered.get(0));
+                return;
+            }
+            View curCell = findCellByKey(curKey);
+            int[] curSlot = curCell != null ? mSlotMap.get(curCell) : null;
+            if (curSlot == null) {
+                DesktopShortcutItem first = (DesktopShortcutItem) ordered.get(0).getTag();
+                selectSingle(first.storageKey);
+                return;
+            }
+            int dx = 0;
+            int dy = 0;
+            if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT) dx = -1;
+            else if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) dx = 1;
+            else if (keyCode == KeyEvent.KEYCODE_DPAD_UP) dy = -1;
+            else if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) dy = 1;
+            if (dx == 0 && dy == 0) return;
+
+            View best = null;
+            int bestScore = Integer.MAX_VALUE;
+            for (View cell : ordered) {
+                if (cell == curCell) continue;
+                int[] pos = mSlotMap.get(cell);
+                if (pos == null) continue;
+                int dCol = pos[0] - curSlot[0];
+                int dRow = pos[1] - curSlot[1];
+                int primary = (dx != 0) ? (dCol * dx) : (dRow * dy);
+                if (primary <= 0) continue;
+                int secondary = (dx != 0) ? Math.abs(dRow) : Math.abs(dCol);
+                int score = secondary * 1000 + primary;
+                if (score < bestScore) {
+                    bestScore = score;
+                    best = cell;
+                }
+            }
+            if (best == null) return;
+            DesktopShortcutItem target = (DesktopShortcutItem) best.getTag();
+            if (extendSelection) {
+                selectRangeTo(target.storageKey, false);
+                mSelectionAnchorKey = target.storageKey;
+            } else {
+                selectSingle(target.storageKey);
+            }
+            ensureCellVisible(best);
+        }
+
+        private void ensureCellVisible(View cell) {
+            if (cell == null) return;
+            int top = cell.getTop() + mGridLayout.getTop();
+            int bottom = cell.getBottom() + mGridLayout.getTop();
+            int scrollY = mScrollView.getScrollY();
+            int viewH = mScrollView.getHeight();
+            if (viewH <= 0) return;
+            if (top < scrollY) {
+                mScrollView.smoothScrollTo(0, top);
+            } else if (bottom > scrollY + viewH) {
+                mScrollView.smoothScrollTo(0, bottom - viewH);
+            }
         }
 
         @Override
@@ -1656,8 +1827,34 @@ public final class LauncherCustomDesktopHook {
             }
             Context ctx = getContext();
             boolean ctrl = mCtrlDown || (event != null && event.isCtrlPressed());
+            boolean shift = mShiftDown || (event != null && event.isShiftPressed());
             if (ctrl && keyCode == KeyEvent.KEYCODE_A) {
                 selectAllItems();
+                return true;
+            }
+            if (ctrl && (keyCode == KeyEvent.KEYCODE_C || keyCode == KeyEvent.KEYCODE_X)) {
+                List<DesktopShortcutItem> selected = getSelectedItems();
+                if (!selected.isEmpty() && isFileBasedDesktop(ctx)) {
+                    copyOrCutItemsToClipboard(ctx, selected, keyCode == KeyEvent.KEYCODE_X);
+                    return true;
+                }
+            }
+            if (ctrl && keyCode == KeyEvent.KEYCODE_V) {
+                if (isFileBasedDesktop(ctx) && hasDesktopClipboardFiles()) {
+                    pasteClipboardToDesktop(ctx, -1, -1);
+                    return true;
+                }
+            }
+            if (keyCode == KeyEvent.KEYCODE_F5) {
+                sDexscCache.evictAll();
+                sPrefsAppCache.evictAll();
+                sThumbCache.evictAll();
+                rebuildGridAsync();
+                return true;
+            }
+            if (keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_DPAD_DOWN
+                    || keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                navigateGridByKey(keyCode, shift);
                 return true;
             }
             if (keyCode == KeyEvent.KEYCODE_ESCAPE) {
@@ -1684,14 +1881,14 @@ public final class LauncherCustomDesktopHook {
             if ((keyCode == KeyEvent.KEYCODE_DEL || keyCode == KeyEvent.KEYCODE_FORWARD_DEL)) {
                 List<DesktopShortcutItem> selected = getSelectedItems();
                 if (!selected.isEmpty()) {
-                    confirmAndDeleteOrRemoveSelection(ctx, selected);
+                    confirmAndDeleteOrRemoveSelection(ctx, selected, true);
                     return true;
                 }
             }
             if (keyCode == KeyEvent.KEYCODE_F2 && mInlineRenameEditor == null) {
                 List<DesktopShortcutItem> selected = getSelectedItems();
                 if (selected.size() == 1 && selected.get(0).backingFile != null) {
-                    startInlineRename(ctx, selected.get(0));
+                    startInlineRename(ctx, selected.get(0), 0);
                     return true;
                 }
             }
@@ -1792,46 +1989,56 @@ public final class LauncherCustomDesktopHook {
                     @Override
                     public void onReceive(Context ctx, Intent intent) {
                         if (intent == null) return;
-                        if (ModConfig.ACTION_DESKTOP_COMMAND.equals(intent.getAction())) {
-                            Context viewCtx = getContext();
-                            if (viewCtx == null) viewCtx = ctx;
-                            boolean isExternalView = !LauncherDexTaskbarHook.isBuiltInDisplay(viewCtx);
-                            String scope = intent.getStringExtra("scope");
-                            if ("internal".equals(scope) && isExternalView) {
-                                return;
-                            }
-                            if ("external".equals(scope) && !isExternalView) {
-                                return;
-                            }
-                            String cmd = intent.getStringExtra("command");
-                            if ("launch_deep_shortcut".equals(cmd)) {
-                                if (isExternalView && !"external".equals(scope)) {
+                        try {
+                            if (ModConfig.ACTION_DESKTOP_COMMAND.equals(intent.getAction())) {
+                                Context viewCtx = getContext();
+                                if (viewCtx == null) viewCtx = ctx;
+                                int myDisplayId = getViewDisplayId(ClassicDexDesktopView.this);
+                                int targetDisplayId = intent.getIntExtra("display_id", -1);
+                                if (targetDisplayId >= 0 && targetDisplayId != myDisplayId) {
                                     return;
                                 }
-                                String pkg = intent.getStringExtra("pkg");
-                                String shortcutId = intent.getStringExtra("shortcut_id");
-                                int userId = intent.getIntExtra("userid", -1);
-                                boolean freeform = intent.getBooleanExtra("freeform", true);
-                                ActivityOptions opts = makeLaunchOptions(viewCtx, freeform);
-                                startDeepShortcut(viewCtx, pkg, shortcutId, userId, opts);
-                                return;
+                                boolean isExternalView = !LauncherDexTaskbarHook.isBuiltInDisplay(viewCtx);
+                                String scope = intent.getStringExtra("scope");
+                                if ("internal".equals(scope) && isExternalView) {
+                                    return;
+                                }
+                                if ("external".equals(scope) && !isExternalView) {
+                                    return;
+                                }
+                                String cmd = intent.getStringExtra("command");
+                                if ("launch_deep_shortcut".equals(cmd)) {
+                                    if (targetDisplayId < 0 && isExternalView && !"external".equals(scope)) {
+                                        return;
+                                    }
+                                    String pkg = intent.getStringExtra("pkg");
+                                    String shortcutId = intent.getStringExtra("shortcut_id");
+                                    int userId = intent.getIntExtra("userid", -1);
+                                    boolean freeform = intent.getBooleanExtra("freeform", true);
+                                    ActivityOptions opts = makeLaunchOptions(viewCtx, freeform);
+                                    startDeepShortcut(viewCtx, pkg, shortcutId, userId, opts);
+                                    return;
+                                }
+                                if ("reset_shortcuts".equals(cmd)) {
+                                    resetDesktopShortcuts(viewCtx);
+                                    sDexscCache.evictAll();
+                                    sPrefsAppCache.evictAll();
+                                } else if ("import_legacy_shortcuts".equals(cmd)) {
+                                    importNonFileShortcutsToFileDesktop(viewCtx);
+                                }
+                                rebuildGridAsync();
                             }
-                            if ("reset_shortcuts".equals(cmd)) {
-                                resetDesktopShortcuts(viewCtx);
-                                sDexscCache.evictAll();
-                                sPrefsAppCache.evictAll();
-                            } else if ("import_legacy_shortcuts".equals(cmd)) {
-                                importNonFileShortcutsToFileDesktop(viewCtx);
-                            }
-                            rebuildGridAsync();
+                        } catch (Throwable t) {
+                            XposedBridge.log(ModConfig.TAG + ": desktop command error: " + t);
                         }
                     }
                 };
-                if (Build.VERSION.SDK_INT >= 33) {
-                    appCtx.registerReceiver(mCommandReceiver, filter, 2 /* RECEIVER_EXPORTED */);
-                } else {
-                    appCtx.registerReceiver(mCommandReceiver, filter);
-                }
+                appCtx.registerReceiver(
+                        mCommandReceiver,
+                        filter,
+                        ModConfig.PERMISSION_INTERNAL_IPC,
+                        mUiHandler,
+                        ModConfig.FLAG_RECEIVER_EXPORTED);
             } catch (Throwable ignored) {
                 mCommandReceiver = null;
             }
@@ -1875,7 +2082,7 @@ public final class LauncherCustomDesktopHook {
             int cols = gm.cols;
             int rows = gm.rows;
             boolean freePlacement = isFreePlacementDesktop(ctx);
-            List<DesktopShortcutItem> items = loadDesktopShortcuts(ctx, cols * rows);
+            List<DesktopShortcutItem> items = loadDesktopShortcuts(ctx);
             if (freePlacement) {
                 Map<String, int[]> placements = resolveGridPlacements(ctx, items, cols, rows);
                 int maxRow = rows - 1;
@@ -1932,7 +2139,7 @@ public final class LauncherCustomDesktopHook {
                     mUiHandler.post(new Runnable() {
                         @Override
                         public void run() {
-                            if (gen != mLoadGeneration || getContext() == null) {
+                            if (gen != mLoadGeneration || !isAttachedToWindow() || getContext() == null) {
                                 return;
                             }
                             syncFileObserver(getContext());
@@ -2150,12 +2357,8 @@ public final class LauncherCustomDesktopHook {
             slot.setLayoutParams(lp);
             slot.setClickable(true);
             slot.setLongClickable(true);
-            if (Build.VERSION.SDK_INT >= 26) {
-                slot.setDefaultFocusHighlightEnabled(false);
-            }
-            if (Build.VERSION.SDK_INT >= 23) {
-                slot.setContextClickable(true);
-            }
+            slot.setDefaultFocusHighlightEnabled(false);
+            slot.setContextClickable(true);
 
             slot.setOnClickListener(new OnClickListener() {
                 @Override
@@ -2172,15 +2375,13 @@ public final class LauncherCustomDesktopHook {
                     return true;
                 }
             });
-            if (Build.VERSION.SDK_INT >= 23) {
-                slot.setOnContextClickListener(new OnContextClickListener() {
-                    @Override
-                    public boolean onContextClick(View v) {
-                        handleSecondaryMenuAt(mLastTouchX, mLastTouchY);
-                        return true;
-                    }
-                });
-            }
+            slot.setOnContextClickListener(new OnContextClickListener() {
+                @Override
+                public boolean onContextClick(View v) {
+                    handleSecondaryMenuAt(mLastTouchX, mLastTouchY);
+                    return true;
+                }
+            });
             slot.setOnDragListener(new OnDragListener() {
                 @Override
                 public boolean onDrag(View v, DragEvent event) {
@@ -2284,21 +2485,36 @@ public final class LauncherCustomDesktopHook {
             int padTop = Math.max(dpToPx(context, 1), Math.round(cellDim * 0.03f));
             int padBottom = Math.max(dpToPx(context, 1), Math.round(cellDim * 0.02f));
             cell.setPadding(padH, padTop, padH, padBottom);
-            if (Build.VERSION.SDK_INT >= 23) {
-                cell.setContextClickable(true);
-            }
-            if (Build.VERSION.SDK_INT >= 26) {
-                cell.setDefaultFocusHighlightEnabled(false);
-            }
+            cell.setContextClickable(true);
+            cell.setDefaultFocusHighlightEnabled(false);
             cell.setLayoutParams(lp);
+            cell.setTooltipText(buildItemTooltip(item));
 
+            int iconGap = Math.max(dpToPx(context, 1), Math.round(cellDim * 0.02f));
+            boolean showShortcutBadge = item.backingFile != null && !item.isFileEntry;
             ImageView iconView = new ImageView(context);
             iconView.setImageDrawable(item.icon);
             iconView.setScaleType(ImageView.ScaleType.FIT_CENTER);
-            LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(iconSizePx, iconSizePx);
-            int iconGap = Math.max(dpToPx(context, 1), Math.round(cellDim * 0.02f));
-            iconLp.bottomMargin = iconGap;
-            cell.addView(iconView, iconLp);
+
+            if (showShortcutBadge) {
+                FrameLayout iconWrap = new FrameLayout(context);
+                iconWrap.addView(iconView, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                ImageView badgeView = new ImageView(context);
+                badgeView.setImageBitmap(getShortcutBadgeBitmap());
+                badgeView.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                int badgePx = Math.max(dpToPx(context, 12), Math.round(iconSizePx * 0.32f));
+                FrameLayout.LayoutParams bLp = new FrameLayout.LayoutParams(badgePx, badgePx);
+                bLp.gravity = Gravity.BOTTOM | Gravity.START;
+                iconWrap.addView(badgeView, bLp);
+                LinearLayout.LayoutParams wrapLp = new LinearLayout.LayoutParams(iconSizePx, iconSizePx);
+                wrapLp.bottomMargin = iconGap;
+                cell.addView(iconWrap, wrapLp);
+            } else {
+                LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(iconSizePx, iconSizePx);
+                iconLp.bottomMargin = iconGap;
+                cell.addView(iconView, iconLp);
+            }
 
             if (item.isFileEntry && !item.isDirectory && item.backingFile != null) {
                 scheduleAsyncThumbnailIfNeeded(context, item, iconView, iconSizePx);
@@ -2345,7 +2561,7 @@ public final class LauncherCustomDesktopHook {
                     }
 
                     boolean requireDoubleClick = isDoubleClickDesktop(context);
-                    long now = System.currentTimeMillis();
+                    long now = SystemClock.uptimeMillis();
                     if (requireDoubleClick) {
                         selectSingle(item.storageKey);
                         if (item.storageKey.equals(mLastClickedKey) && (now - mLastClickTime) < 420L) {
@@ -2377,23 +2593,21 @@ public final class LauncherCustomDesktopHook {
                 }
             });
 
-            if (Build.VERSION.SDK_INT >= 23) {
-                cell.setOnContextClickListener(new OnContextClickListener() {
-                    @Override
-                    public boolean onContextClick(View v) {
-                        long now = SystemClock.uptimeMillis();
-                        if (now - mLastSecondaryMenuTime < 180L) return true;
-                        mLastSecondaryMenuTime = now;
-                        if (!mSelectedKeys.contains(item.storageKey)) {
-                            selectSingle(item.storageKey);
-                        }
-                        List<DesktopShortcutItem> selected = getSelectedItems();
-                        if (selected.isEmpty()) selected = Collections.singletonList(item);
-                        showSelectionContextMenu(context, cell, selected);
-                        return true;
+            cell.setOnContextClickListener(new OnContextClickListener() {
+                @Override
+                public boolean onContextClick(View v) {
+                    long now = SystemClock.uptimeMillis();
+                    if (now - mLastSecondaryMenuTime < 180L) return true;
+                    mLastSecondaryMenuTime = now;
+                    if (!mSelectedKeys.contains(item.storageKey)) {
+                        selectSingle(item.storageKey);
                     }
-                });
-            }
+                    List<DesktopShortcutItem> selected = getSelectedItems();
+                    if (selected.isEmpty()) selected = Collections.singletonList(item);
+                    showSelectionContextMenu(context, cell, selected);
+                    return true;
+                }
+            });
 
             cell.setOnHoverListener(new OnHoverListener() {
                 @Override
@@ -2482,8 +2696,12 @@ public final class LauncherCustomDesktopHook {
                             return handleDropOnSlot(slotCol, slotRow, item,
                                     cell.getLeft() + event.getX(), cell.getTop() + event.getY(), event);
                         case DragEvent.ACTION_DRAG_ENDED:
+                            clearDropHighlight();
                             cell.setAlpha(1.0f);
                             restoreCellBackground(cell);
+                            if (!(local instanceof DragSession)) {
+                                sLastHoneyDragInfo = null;
+                            }
                             return true;
                     }
                     return false;
@@ -2539,8 +2757,12 @@ public final class LauncherCustomDesktopHook {
                     dragFlags = 0;
                 }
                 View.DragShadowBuilder shadow = new MultiDragShadowBuilder(cell, draggedKeys.size());
+                File srcDir = isFileBasedDesktop(getContext()) ? getDesktopDirectory(getContext()) : null;
+                String srcFolderPath = srcDir != null
+                        ? ModConfig.normalizeDesktopFolderPath(srcDir.getAbsolutePath()) : "";
                 DragSession session = new DragSession(
-                        item, cell, draggedKeys, draggedItems, startSlots,
+                        item, cell, getViewDisplayId(this), srcFolderPath,
+                        draggedKeys, draggedItems, startSlots,
                         startGridX, startGridY, openMenuIfStationary, externalFileDrag);
                 cell.startDragAndDrop(clip, shadow, session, dragFlags);
                 for (View cv : mCellViews) {
@@ -2604,19 +2826,24 @@ public final class LauncherCustomDesktopHook {
                     return true;
                 }
 
+                int myDisplayId = getViewDisplayId(this);
+                File myDir = isFileBasedDesktop(ctx) ? getDesktopDirectory(ctx) : null;
+                String myFolderPath = myDir != null
+                        ? ModConfig.normalizeDesktopFolderPath(myDir.getAbsolutePath()) : "";
+                boolean crossDisplayDifferentFolder = (session.sourceDisplayId != myDisplayId)
+                        && (!isFileBasedDesktop(ctx) || !myFolderPath.equals(session.sourceFolderPath));
+                if (crossDisplayDifferentFolder) {
+                    handleCrossDisplayDragDrop(ctx, session, col, row, targetItem);
+                    return true;
+                }
+
                 if (targetItem != null && targetItem.isDirectory && targetItem.backingFile != null
                         && !session.draggedKeys.contains(targetItem.storageKey)) {
-                    List<DesktopShortcutItem> movable = collectMovableFileItemsForFolder(
+                    final List<DesktopShortcutItem> movable = collectMovableFileItemsForFolder(
                             session.draggedKeys, targetItem.backingFile);
                     if (!movable.isEmpty()) {
-                        int moved = moveDesktopItemsIntoFolder(ctx, movable, targetItem.backingFile);
-                        if (moved > 0) {
-                            clearSelection();
-                            rebuildGrid();
-                            mUiHandler.removeCallbacks(mDebouncedFileRefresh);
-                        } else {
-                            Toast.makeText(ctx, "Could not move into folder", Toast.LENGTH_SHORT).show();
-                        }
+                        final File destDir = targetItem.backingFile;
+                        moveDesktopItemsIntoFolderAsync(ctx, movable, destDir);
                         return true;
                     }
                 }
@@ -2705,26 +2932,78 @@ public final class LauncherCustomDesktopHook {
          * are accepted externally while My Files is active and verified new copies appear outside
          * the Desktop directory, convert the operation into a Move by removing the source items.
          */
+        private void handleCrossDisplayDragDrop(
+                final Context ctx,
+                final DragSession session,
+                final int targetCol,
+                final int targetRow,
+                final DesktopShortcutItem targetItem) {
+            if (!isFileBasedDesktop(ctx)) {
+                Toast.makeText(ctx, "Enable File-Based Desktop to drag between screens", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            final boolean intoFolder = targetItem != null && targetItem.isDirectory && targetItem.backingFile != null;
+            final File destDir = intoFolder ? targetItem.backingFile : getDesktopDirectory(ctx);
+            if (destDir == null || !destDir.isDirectory()) return;
+            final List<DesktopShortcutItem> items = new ArrayList<DesktopShortcutItem>();
+            for (DesktopShortcutItem di : session.draggedItems) {
+                if (di != null && di.backingFile != null && di.backingFile.exists()) {
+                    if (!di.isDirectory || !DesktopFileOps.isSameOrSubDirectory(di.backingFile, destDir)) {
+                        items.add(di);
+                    }
+                }
+            }
+            if (items.isEmpty()) return;
+            final boolean freePlacement = isFreePlacementDesktop(ctx);
+            sFileOpExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    final List<String> newKeys = new ArrayList<String>();
+                    final List<String> scanPaths = new ArrayList<String>();
+                    for (DesktopShortcutItem di : items) {
+                        File src = di.backingFile;
+                        File dest = DesktopFileOps.uniqueChildFile(destDir, src.getName());
+                        if (DesktopFileOps.moveFileOrDirectory(src, dest)) {
+                            scanPaths.add(src.getAbsolutePath());
+                            scanPaths.add(dest.getAbsolutePath());
+                            if (!intoFolder) {
+                                newKeys.add(FILE_ENTRY_PREFIX + dest.getName());
+                            }
+                        }
+                    }
+                    if (!scanPaths.isEmpty()) {
+                        DesktopFileOps.notifyMediaScannerPaths(ctx, scanPaths);
+                    }
+                    mUiHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (!intoFolder && !newKeys.isEmpty()) {
+                                placeNewKeysOnDesktop(ctx, newKeys, targetCol, targetRow, targetItem, freePlacement);
+                            }
+                            syncDesktopVisibilityOnMainThread(true);
+                        }
+                    });
+                }
+            });
+        }
+
         private void scheduleExternalMoveCleanupIfCopiedByMyFiles(final Context ctx, final DragSession session) {
             if (ctx == null || session == null || session.draggedItems == null || session.draggedItems.isEmpty()) {
                 return;
             }
-            if (!isMyFilesTaskActive(ctx)) return;
+            if (!isMyFilesTopTask(ctx)) return;
             final File desktopDir = getDesktopDirectory(ctx);
             if (desktopDir == null) return;
             final String desktopPath = desktopDir.getAbsolutePath();
 
+            // External drags only include regular files (buildExternalDragClipData skips directories);
+            // never include directories in cleanup candidates.
             final List<DesktopShortcutItem> candidates = new ArrayList<>();
             final Map<String, Long> expectedSizes = new HashMap<>();
-            final Map<String, Integer> expectedDirCounts = new HashMap<>();
             for (DesktopShortcutItem di : session.draggedItems) {
-                if (di == null || di.backingFile == null || !di.backingFile.exists()) continue;
+                if (di == null || di.isDirectory || di.backingFile == null || !di.backingFile.isFile()) continue;
                 candidates.add(di);
-                if (di.backingFile.isDirectory()) {
-                    expectedDirCounts.put(di.storageKey, countRegularFiles(di.backingFile, 2000));
-                } else {
-                    expectedSizes.put(di.storageKey, di.backingFile.length());
-                }
+                expectedSizes.put(di.storageKey, di.backingFile.length());
             }
             if (candidates.isEmpty()) return;
 
@@ -2756,13 +3035,10 @@ public final class LauncherCustomDesktopHook {
                                 it.remove();
                                 continue;
                             }
-                            boolean isDir = item.backingFile.isDirectory();
                             long expectedSize = expectedSizes.containsKey(item.storageKey)
                                     ? expectedSizes.get(item.storageKey) : -1L;
-                            int expectedCount = expectedDirCounts.containsKey(item.storageKey)
-                                    ? expectedDirCounts.get(item.storageKey) : 0;
                             if (findVerifiedExternalCopy(
-                                    ctx, item.backingFile, isDir, expectedSize, expectedCount,
+                                    ctx, item.backingFile, false, expectedSize, 0,
                                     minEpochSec, desktopPath, inProgressOut)) {
                                 verified.add(item);
                                 it.remove();
@@ -2770,34 +3046,34 @@ public final class LauncherCustomDesktopHook {
                         }
 
                         if (!verified.isEmpty()) {
-                            final List<DesktopShortcutItem> batch = new ArrayList<>(verified);
-                            verified.clear();
-                            mUiHandler.post(new Runnable() {
-                                @Override
-                                public void run() {
-                                    List<String> keysToRemove = new ArrayList<>();
-                                    List<String> scanPaths = new ArrayList<>();
-                                    boolean anyRemoved = false;
-                                    for (DesktopShortcutItem di : batch) {
-                                        if (di.backingFile != null && di.backingFile.exists()) {
-                                            if (deleteRecursive(di.backingFile)) {
-                                                anyRemoved = true;
-                                                keysToRemove.add(di.storageKey);
-                                                scanPaths.add(di.backingFile.getAbsolutePath());
-                                            }
-                                        }
-                                    }
-                                    if (!keysToRemove.isEmpty()) {
-                                        removeDesktopKeysWithoutDeletingFiles(ctx, keysToRemove);
-                                    }
-                                    if (!scanPaths.isEmpty()) {
-                                        notifyMediaScannerPaths(ctx, scanPaths);
-                                    }
-                                    if (anyRemoved && isAttachedToWindow()) {
-                                        rebuildGrid();
+                            final List<String> keysToRemove = new ArrayList<>();
+                            final List<String> scanPaths = new ArrayList<>();
+                            for (DesktopShortcutItem di : verified) {
+                                if (di.backingFile != null && di.backingFile.exists()
+                                        && DesktopFileOps.isStrictChildOf(di.backingFile, desktopDir)) {
+                                    if (DesktopFileOps.deleteRecursive(di.backingFile)) {
+                                        keysToRemove.add(di.storageKey);
+                                        scanPaths.add(di.backingFile.getAbsolutePath());
                                     }
                                 }
-                            });
+                            }
+                            verified.clear();
+                            if (!keysToRemove.isEmpty()) {
+                                removeDesktopKeysWithoutDeletingFiles(ctx, keysToRemove);
+                            }
+                            if (!scanPaths.isEmpty()) {
+                                DesktopFileOps.notifyMediaScannerPaths(ctx, scanPaths);
+                            }
+                            if (!keysToRemove.isEmpty()) {
+                                mUiHandler.post(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        if (isAttachedToWindow()) {
+                                            rebuildGridAsync();
+                                        }
+                                    }
+                                });
+                            }
                         }
 
                         if (pending.isEmpty()) break;
@@ -2806,7 +3082,7 @@ public final class LauncherCustomDesktopHook {
                             break;
                         }
                         if (step >= pollDelaysMs.length && !inProgressOut[0]) {
-                            if (!isMyFilesTaskActive(ctx) || (nowMs - startMs) >= maxWaitNoProgressMs) {
+                            if (!isMyFilesTopTask(ctx) || (nowMs - startMs) >= maxWaitNoProgressMs) {
                                 break;
                             }
                         }
@@ -2940,56 +3216,80 @@ public final class LauncherCustomDesktopHook {
                 DesktopShortcutItem di = (DesktopShortcutItem) cell.getTag();
                 if (di.backingFile == null || !di.backingFile.exists()) continue;
                 if (di.backingFile.equals(destDir)) continue;
-                if (di.isDirectory && isSameOrSubDirectory(di.backingFile, destDir)) continue;
+                if (di.isDirectory && DesktopFileOps.isSameOrSubDirectory(di.backingFile, destDir)) continue;
                 out.add(di);
             }
             return out;
         }
 
-        private int moveDesktopItemsIntoFolder(Context ctx, List<DesktopShortcutItem> items, File destDir) {
+        private void moveDesktopItemsIntoFolderAsync(
+                final Context ctx, final List<DesktopShortcutItem> items, final File destDir) {
             if (ctx == null || items == null || items.isEmpty() || destDir == null || !destDir.isDirectory()) {
-                return 0;
+                return;
             }
-            int moved = 0;
-            List<String> movedKeys = new ArrayList<>();
-            List<String> scanPaths = new ArrayList<>();
-            for (DesktopShortcutItem item : items) {
-                File src = item.backingFile;
-                if (src == null || !src.exists()) continue;
-                File dest = uniqueChildFile(destDir, src.getName());
-                if (moveFileOrDirectory(src, dest)) {
-                    moved++;
-                    movedKeys.add(item.storageKey);
-                    scanPaths.add(src.getAbsolutePath());
-                    scanPaths.add(dest.getAbsolutePath());
+            sFileOpExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    int moved = 0;
+                    List<String> movedKeys = new ArrayList<>();
+                    List<String> scanPaths = new ArrayList<>();
+                    for (DesktopShortcutItem item : items) {
+                        File src = item.backingFile;
+                        if (src == null || !src.exists()) continue;
+                        File dest = DesktopFileOps.uniqueChildFile(destDir, src.getName());
+                        if (DesktopFileOps.moveFileOrDirectory(src, dest)) {
+                            moved++;
+                            movedKeys.add(item.storageKey);
+                            scanPaths.add(src.getAbsolutePath());
+                            scanPaths.add(dest.getAbsolutePath());
+                        }
+                    }
+                    if (!movedKeys.isEmpty()) {
+                        removeDesktopKeysWithoutDeletingFiles(ctx, movedKeys);
+                        DesktopFileOps.notifyMediaScannerPaths(ctx, scanPaths);
+                    }
+                    final int finalMoved = moved;
+                    mUiHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (finalMoved > 0) {
+                                clearSelection();
+                                rebuildGridAsync();
+                                mUiHandler.removeCallbacks(mDebouncedFileRefresh);
+                            } else {
+                                Toast.makeText(ctx, "Could not move into folder", Toast.LENGTH_SHORT).show();
+                            }
+                        }
+                    });
                 }
-            }
-            if (!movedKeys.isEmpty()) {
-                removeDesktopKeysWithoutDeletingFiles(ctx, movedKeys);
-                notifyMediaScannerPaths(ctx, scanPaths);
-            }
-            return moved;
+            });
+        }
+
+        private static boolean isSupportedDropUriScheme(Uri uri) {
+            if (uri == null) return false;
+            String scheme = uri.getScheme();
+            return "content".equalsIgnoreCase(scheme) || "file".equalsIgnoreCase(scheme);
         }
 
         private boolean handleExternalFileDrop(
-                Context ctx,
+                final Context ctx,
                 DragEvent event,
-                int targetCol,
-                int targetRow,
-                DesktopShortcutItem targetItem,
-                boolean freePlacement) {
+                final int targetCol,
+                final int targetRow,
+                final DesktopShortcutItem targetItem,
+                final boolean freePlacement) {
             ClipData clip = event != null ? event.getClipData() : null;
             if (clip == null) return false;
 
             boolean hasFilePayload = false;
-            List<Uri> uris = new ArrayList<>();
-            List<File> textFiles = new ArrayList<>();
+            final List<Uri> uris = new ArrayList<>();
+            final List<File> textFiles = new ArrayList<>();
 
             for (int i = 0; i < clip.getItemCount(); i++) {
                 ClipData.Item ci = clip.getItemAt(i);
                 if (ci == null) continue;
                 Uri u = ci.getUri();
-                if (u != null) {
+                if (isSupportedDropUriScheme(u)) {
                     uris.add(u);
                     hasFilePayload = true;
                     continue;
@@ -2997,13 +3297,13 @@ public final class LauncherCustomDesktopHook {
                 Intent intent = ci.getIntent();
                 if (intent != null) {
                     Uri intentData = intent.getData();
-                    if (intentData != null) {
+                    if (isSupportedDropUriScheme(intentData)) {
                         uris.add(intentData);
                         hasFilePayload = true;
                     }
                     try {
                         Uri stream = intent.getParcelableExtra(Intent.EXTRA_STREAM);
-                        if (stream != null) {
+                        if (isSupportedDropUriScheme(stream)) {
                             uris.add(stream);
                             hasFilePayload = true;
                         }
@@ -3012,7 +3312,7 @@ public final class LauncherCustomDesktopHook {
                         ArrayList<Uri> streams = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
                         if (streams != null) {
                             for (Uri s : streams) {
-                                if (s != null) {
+                                if (isSupportedDropUriScheme(s)) {
                                     uris.add(s);
                                     hasFilePayload = true;
                                 }
@@ -3057,136 +3357,155 @@ public final class LauncherCustomDesktopHook {
 
             if (!hasFilePayload) return false;
 
-            boolean droppingIntoFolder = (targetItem != null && targetItem.isDirectory && targetItem.backingFile != null);
+            final boolean droppingIntoFolder = (targetItem != null && targetItem.isDirectory && targetItem.backingFile != null);
             if (!droppingIntoFolder && !isFileBasedDesktop(ctx)) {
                 Toast.makeText(ctx, "Enable File-Based Desktop in DeX+ Settings to drop files", Toast.LENGTH_SHORT).show();
                 return false;
             }
 
-            File destDir = droppingIntoFolder ? targetItem.backingFile : getDesktopDirectory(ctx);
+            final File destDir = droppingIntoFolder ? targetItem.backingFile : getDesktopDirectory(ctx);
             if (destDir == null || !destDir.isDirectory()) return false;
 
-            DragAndDropPermissions dndPerms = null;
-            if (Build.VERSION.SDK_INT >= 24) {
-                try {
-                    Activity act = unwrapActivity(ctx);
-                    if (act != null) {
-                        dndPerms = act.requestDragAndDropPermissions(event);
-                    }
-                } catch (Throwable ignored) {}
-            }
-
-            int handledCount = 0;
-            List<String> newKeys = new ArrayList<>();
-            List<String> scanPaths = new ArrayList<>();
+            DragAndDropPermissions acquiredPerms = null;
             try {
-                for (Uri uri : uris) {
-                    File srcFile = resolveLocalFileFromUri(ctx, uri);
-                    if (srcFile != null && srcFile.exists()) {
-                        if (srcFile.getParentFile() != null && srcFile.getParentFile().equals(destDir)) {
-                            continue;
-                        }
-                        if (srcFile.isDirectory() && isSameOrSubDirectory(srcFile, destDir)) {
-                            continue;
-                        }
-                        File destFile = uniqueChildFile(destDir, srcFile.getName());
-                        if (moveFileOrDirectory(srcFile, destFile)) {
-                            handledCount++;
-                            scanPaths.add(srcFile.getAbsolutePath());
-                            scanPaths.add(destFile.getAbsolutePath());
-                            if (!droppingIntoFolder) {
-                                newKeys.add(FILE_ENTRY_PREFIX + destFile.getName());
-                            }
-                        }
-                    } else {
-                        File copied = copyUriToDestination(ctx, uri, destDir);
-                        if (copied != null) {
-                            handledCount++;
-                            scanPaths.add(copied.getAbsolutePath());
-                            if (!droppingIntoFolder) {
-                                newKeys.add(FILE_ENTRY_PREFIX + copied.getName());
-                            }
-                        }
-                    }
+                Activity act = unwrapActivity(ctx);
+                if (act != null) {
+                    acquiredPerms = act.requestDragAndDropPermissions(event);
                 }
+            } catch (Throwable ignored) {}
+            final DragAndDropPermissions dndPerms = acquiredPerms;
 
-                for (File srcFile : textFiles) {
-                    if (srcFile == null || !srcFile.exists()) continue;
-                    if (srcFile.getParentFile() != null && srcFile.getParentFile().equals(destDir)) continue;
-                    if (srcFile.isDirectory() && isSameOrSubDirectory(srcFile, destDir)) continue;
-                    File destFile = uniqueChildFile(destDir, srcFile.getName());
-                    if (moveFileOrDirectory(srcFile, destFile)) {
-                        handledCount++;
-                        scanPaths.add(srcFile.getAbsolutePath());
-                        scanPaths.add(destFile.getAbsolutePath());
-                        if (!droppingIntoFolder) {
-                            newKeys.add(FILE_ENTRY_PREFIX + destFile.getName());
-                        }
-                    }
-                }
-            } finally {
-                if (dndPerms != null && Build.VERSION.SDK_INT >= 24) {
+            sFileOpExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    int handledCount = 0;
+                    final List<String> newKeys = new ArrayList<>();
+                    final List<String> scanPaths = new ArrayList<>();
                     try {
-                        dndPerms.release();
-                    } catch (Throwable ignored) {}
-                }
-            }
-
-            if (handledCount <= 0) {
-                return false;
-            }
-
-            if (!scanPaths.isEmpty()) {
-                notifyMediaScannerPaths(ctx, scanPaths);
-            }
-
-            if (!droppingIntoFolder && !newKeys.isEmpty()) {
-                List<String> order = readSavedKeyOrder(ctx);
-                for (String k : newKeys) {
-                    if (!order.contains(k)) {
-                        order.add(k);
-                    }
-                }
-                saveShortcutList(ctx, new LinkedHashSet<>(order));
-
-                if (freePlacement) {
-                    Map<String, int[]> positions = loadShortcutPositions(ctx);
-                    Set<Long> occupied = new HashSet<>();
-                    for (View cv : mCellViews) {
-                        int[] pos = mSlotMap.get(cv);
-                        if (pos != null) {
-                            occupied.add((((long) pos[1]) << 32) | (pos[0] & 0xFFFFFFFFL));
-                        }
-                    }
-                    int cols = Math.max(1, mCurrentCols);
-                    int colCursor = Math.max(0, Math.min(cols - 1, targetCol));
-                    int rowCursor = Math.max(0, targetRow);
-                    for (String k : newKeys) {
-                        while (occupied.contains((((long) rowCursor) << 32) | (colCursor & 0xFFFFFFFFL))) {
-                            colCursor++;
-                            if (colCursor >= cols) {
-                                colCursor = 0;
-                                rowCursor++;
+                        for (Uri uri : uris) {
+                            File srcFile = resolveLocalFileFromUri(ctx, uri);
+                            if (srcFile != null && srcFile.exists()) {
+                                if (srcFile.getParentFile() != null && srcFile.getParentFile().equals(destDir)) {
+                                    continue;
+                                }
+                                if (srcFile.isDirectory() && DesktopFileOps.isSameOrSubDirectory(srcFile, destDir)) {
+                                    continue;
+                                }
+                                File destFile = DesktopFileOps.uniqueChildFile(destDir, srcFile.getName());
+                                if (DesktopFileOps.moveFileOrDirectory(srcFile, destFile)) {
+                                    handledCount++;
+                                    scanPaths.add(srcFile.getAbsolutePath());
+                                    scanPaths.add(destFile.getAbsolutePath());
+                                    if (!droppingIntoFolder) {
+                                        newKeys.add(FILE_ENTRY_PREFIX + destFile.getName());
+                                    }
+                                }
+                            } else {
+                                File copied = copyUriToDestination(ctx, uri, destDir);
+                                if (copied != null) {
+                                    handledCount++;
+                                    scanPaths.add(copied.getAbsolutePath());
+                                    if (!droppingIntoFolder) {
+                                        newKeys.add(FILE_ENTRY_PREFIX + copied.getName());
+                                    }
+                                }
                             }
                         }
-                        positions.put(k, new int[]{colCursor, rowCursor});
-                        occupied.add((((long) rowCursor) << 32) | (colCursor & 0xFFFFFFFFL));
+
+                        for (File srcFile : textFiles) {
+                            if (srcFile == null || !srcFile.exists()) continue;
+                            if (srcFile.getParentFile() != null && srcFile.getParentFile().equals(destDir)) continue;
+                            if (srcFile.isDirectory() && DesktopFileOps.isSameOrSubDirectory(srcFile, destDir)) continue;
+                            File destFile = DesktopFileOps.uniqueChildFile(destDir, srcFile.getName());
+                            if (DesktopFileOps.moveFileOrDirectory(srcFile, destFile)) {
+                                handledCount++;
+                                scanPaths.add(srcFile.getAbsolutePath());
+                                scanPaths.add(destFile.getAbsolutePath());
+                                if (!droppingIntoFolder) {
+                                    newKeys.add(FILE_ENTRY_PREFIX + destFile.getName());
+                                }
+                            }
+                        }
+                    } finally {
+                        if (dndPerms != null) {
+                            try {
+                                dndPerms.release();
+                            } catch (Throwable ignored) {}
+                        }
                     }
-                    saveShortcutPositions(ctx, positions);
-                } else if (targetItem != null) {
-                    moveMultipleShortcuts(ctx, newKeys, targetItem.storageKey);
+
+                    if (handledCount <= 0) return;
+
+                    if (!scanPaths.isEmpty()) {
+                        DesktopFileOps.notifyMediaScannerPaths(ctx, scanPaths);
+                    }
+
+                    mUiHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (!droppingIntoFolder && !newKeys.isEmpty()) {
+                                placeNewKeysOnDesktop(ctx, newKeys, targetCol, targetRow, targetItem, freePlacement);
+                            }
+                            if (isAttachedToWindow()) {
+                                rebuildGridAsync();
+                                if (!droppingIntoFolder && !newKeys.isEmpty()) {
+                                    mSelectedKeys.clear();
+                                    mSelectedKeys.addAll(newKeys);
+                                    mSelectionAnchorKey = newKeys.get(0);
+                                    refreshSelectionVisuals();
+                                }
+                                mUiHandler.removeCallbacks(mDebouncedFileRefresh);
+                            }
+                        }
+                    });
+                }
+            });
+            return true;
+        }
+
+        private void placeNewKeysOnDesktop(
+                Context ctx,
+                List<String> newKeys,
+                int targetCol,
+                int targetRow,
+                DesktopShortcutItem targetItem,
+                boolean freePlacement) {
+            if (newKeys == null || newKeys.isEmpty()) return;
+            List<String> order = readSavedKeyOrder(ctx);
+            for (String k : newKeys) {
+                if (!order.contains(k)) {
+                    order.add(k);
                 }
             }
+            saveShortcutList(ctx, new LinkedHashSet<>(order));
 
-            rebuildGrid();
-            if (!droppingIntoFolder && !newKeys.isEmpty()) {
-                mSelectedKeys.clear();
-                mSelectedKeys.addAll(newKeys);
-                mSelectionAnchorKey = newKeys.get(0);
-                refreshSelectionVisuals();
+            if (freePlacement) {
+                Map<String, int[]> positions = loadShortcutPositions(ctx);
+                Set<Long> occupied = new HashSet<>();
+                for (View cv : mCellViews) {
+                    int[] pos = mSlotMap.get(cv);
+                    if (pos != null) {
+                        occupied.add((((long) pos[1]) << 32) | (pos[0] & 0xFFFFFFFFL));
+                    }
+                }
+                int cols = Math.max(1, mCurrentCols);
+                int colCursor = targetCol >= 0 ? Math.max(0, Math.min(cols - 1, targetCol)) : 0;
+                int rowCursor = Math.max(0, targetRow);
+                for (String k : newKeys) {
+                    while (occupied.contains((((long) rowCursor) << 32) | (colCursor & 0xFFFFFFFFL))) {
+                        colCursor++;
+                        if (colCursor >= cols) {
+                            colCursor = 0;
+                            rowCursor++;
+                        }
+                    }
+                    positions.put(k, new int[]{colCursor, rowCursor});
+                    occupied.add((((long) rowCursor) << 32) | (colCursor & 0xFFFFFFFFL));
+                }
+                saveShortcutPositions(ctx, positions);
+            } else if (targetItem != null) {
+                moveMultipleShortcuts(ctx, newKeys, targetItem.storageKey);
             }
-            mUiHandler.removeCallbacks(mDebouncedFileRefresh);
-            return true;
         }
 
         private void setDropHighlight(View target) {
@@ -3355,7 +3674,10 @@ public final class LauncherCustomDesktopHook {
             }
         }
 
-        private void confirmAndDeleteOrRemoveSelection(final Context context, final List<DesktopShortcutItem> items) {
+        private void confirmAndDeleteOrRemoveSelection(
+                final Context context,
+                final List<DesktopShortcutItem> items,
+                boolean confirmShortcutRemoval) {
             if (items == null || items.isEmpty()) return;
             boolean hasRealFiles = false;
             int folderCount = 0;
@@ -3367,17 +3689,21 @@ public final class LauncherCustomDesktopHook {
                     else fileCount++;
                 }
             }
-            if (!hasRealFiles) {
-                for (DesktopShortcutItem item : items) {
-                    removeShortcutFromDesktop(context, item.storageKey);
-                }
-                clearSelection();
-                rebuildGrid();
+            if (!hasRealFiles && !confirmShortcutRemoval) {
+                performRemoveItemsAsync(context, items);
                 return;
             }
 
+            String title = hasRealFiles ? "Confirm Delete" : "Remove from Desktop";
+            String positive = hasRealFiles ? "Delete" : "Remove";
             String msg;
-            if (items.size() == 1) {
+            if (!hasRealFiles) {
+                if (items.size() == 1) {
+                    msg = "Remove \"" + items.get(0).label + "\" from desktop?";
+                } else {
+                    msg = "Remove " + items.size() + " selected shortcuts from desktop?";
+                }
+            } else if (items.size() == 1) {
                 DesktopShortcutItem single = items.get(0);
                 msg = (single.isDirectory ? "Permanently delete folder \"" : "Permanently delete \"")
                         + single.label + "\" and "
@@ -3390,31 +3716,200 @@ public final class LauncherCustomDesktopHook {
             }
 
             new AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                    .setTitle("Confirm Delete")
+                    .setTitle(title)
                     .setMessage(msg)
-                    .setPositiveButton("Delete", new DialogInterface.OnClickListener() {
+                    .setPositiveButton(positive, new DialogInterface.OnClickListener() {
                         @Override
                         public void onClick(DialogInterface dialog, int which) {
-                            for (DesktopShortcutItem item : items) {
-                                removeShortcutFromDesktop(context, item.storageKey);
-                            }
-                            clearSelection();
-                            rebuildGrid();
+                            performRemoveItemsAsync(context, items);
                         }
                     })
                     .setNegativeButton("Cancel", null)
                     .show();
         }
 
+        private void performRemoveItemsAsync(final Context context, final List<DesktopShortcutItem> items) {
+            final List<DesktopShortcutItem> copy = new ArrayList<DesktopShortcutItem>(items);
+            clearSelection();
+            sFileOpExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    for (DesktopShortcutItem item : copy) {
+                        removeShortcutFromDesktop(context, item.storageKey);
+                    }
+                    mUiHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (isAttachedToWindow()) {
+                                rebuildGridAsync();
+                            }
+                        }
+                    });
+                }
+            });
+        }
+
+        private boolean hasDesktopClipboardFiles() {
+            synchronized (sClipboardFiles) {
+                for (File f : sClipboardFiles) {
+                    if (f != null && f.exists()) return true;
+                }
+            }
+            return false;
+        }
+
+        private void copyOrCutItemsToClipboard(
+                Context context, List<DesktopShortcutItem> items, boolean cut) {
+            List<File> files = new ArrayList<File>();
+            List<String> keys = new ArrayList<String>();
+            for (DesktopShortcutItem it : items) {
+                if (it != null && it.backingFile != null && it.backingFile.exists()) {
+                    files.add(it.backingFile);
+                    keys.add(it.storageKey);
+                }
+            }
+            if (files.isEmpty()) return;
+            synchronized (sClipboardFiles) {
+                sClipboardFiles.clear();
+                sClipboardSourceKeys.clear();
+                sClipboardFiles.addAll(files);
+                sClipboardSourceKeys.addAll(keys);
+                sClipboardCut = cut;
+            }
+            Toast.makeText(context,
+                    (cut ? "Cut " : "Copied ") + files.size()
+                            + (files.size() == 1 ? " item" : " items"),
+                    Toast.LENGTH_SHORT).show();
+        }
+
+        private void pasteClipboardToDesktop(
+                final Context context, final int targetCol, final int targetRow) {
+            if (!isFileBasedDesktop(context)) return;
+            final File destDir = getDesktopDirectory(context);
+            if (destDir == null || !destDir.isDirectory()) return;
+            final List<File> files;
+            final List<String> srcKeys;
+            final boolean cut;
+            synchronized (sClipboardFiles) {
+                files = new ArrayList<File>(sClipboardFiles);
+                srcKeys = new ArrayList<String>(sClipboardSourceKeys);
+                cut = sClipboardCut;
+                if (cut) {
+                    sClipboardFiles.clear();
+                    sClipboardSourceKeys.clear();
+                    sClipboardCut = false;
+                }
+            }
+            if (files.isEmpty()) return;
+            final boolean freePlacement = isFreePlacementDesktop(context);
+            sFileOpExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    final List<String> newKeys = new ArrayList<String>();
+                    final List<String> scanPaths = new ArrayList<String>();
+                    final List<String> removedKeys = new ArrayList<String>();
+                    for (int i = 0; i < files.size(); i++) {
+                        File src = files.get(i);
+                        if (src == null || !src.exists()) continue;
+                        if (src.isDirectory() && DesktopFileOps.isSameOrSubDirectory(src, destDir)) continue;
+                        File dest = DesktopFileOps.uniqueChildFile(destDir, src.getName());
+                        boolean ok;
+                        if (cut) {
+                            if (src.getParentFile() != null && src.getParentFile().equals(destDir)) {
+                                continue;
+                            }
+                            ok = DesktopFileOps.moveFileOrDirectory(src, dest);
+                            if (ok && i < srcKeys.size()) {
+                                removedKeys.add(srcKeys.get(i));
+                                scanPaths.add(src.getAbsolutePath());
+                            }
+                        } else {
+                            ok = DesktopFileOps.copyFileOrDirectory(src, dest);
+                        }
+                        if (ok) {
+                            scanPaths.add(dest.getAbsolutePath());
+                            newKeys.add(FILE_ENTRY_PREFIX + dest.getName());
+                        }
+                    }
+                    if (!removedKeys.isEmpty()) {
+                        removeDesktopKeysWithoutDeletingFiles(context, removedKeys);
+                    }
+                    if (!scanPaths.isEmpty()) {
+                        DesktopFileOps.notifyMediaScannerPaths(context, scanPaths);
+                    }
+                    mUiHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (!newKeys.isEmpty()) {
+                                placeNewKeysOnDesktop(context, newKeys, targetCol, targetRow, null, freePlacement);
+                                rebuildGridAsync();
+                                mSelectedKeys.clear();
+                                mSelectedKeys.addAll(newKeys);
+                                mSelectionAnchorKey = newKeys.get(0);
+                                refreshSelectionVisuals();
+                                mUiHandler.removeCallbacks(mDebouncedFileRefresh);
+                            }
+                        }
+                    });
+                }
+            });
+        }
+
+        private void duplicateDesktopItems(final Context context, final List<DesktopShortcutItem> items) {
+            if (!isFileBasedDesktop(context) || items == null || items.isEmpty()) return;
+            final File destDir = getDesktopDirectory(context);
+            if (destDir == null || !destDir.isDirectory()) return;
+            final boolean freePlacement = isFreePlacementDesktop(context);
+            final List<DesktopShortcutItem> snap = new ArrayList<DesktopShortcutItem>(items);
+            sFileOpExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    final List<String> newKeys = new ArrayList<String>();
+                    final List<String> scanPaths = new ArrayList<String>();
+                    for (DesktopShortcutItem it : snap) {
+                        if (it == null || it.backingFile == null || !it.backingFile.exists()) continue;
+                        File dest = DesktopFileOps.uniqueChildFile(destDir, it.backingFile.getName());
+                        if (DesktopFileOps.copyFileOrDirectory(it.backingFile, dest)) {
+                            scanPaths.add(dest.getAbsolutePath());
+                            newKeys.add(FILE_ENTRY_PREFIX + dest.getName());
+                        }
+                    }
+                    if (!scanPaths.isEmpty()) {
+                        DesktopFileOps.notifyMediaScannerPaths(context, scanPaths);
+                    }
+                    mUiHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (!newKeys.isEmpty()) {
+                                placeNewKeysOnDesktop(context, newKeys, -1, -1, null, freePlacement);
+                                rebuildGridAsync();
+                                mUiHandler.removeCallbacks(mDebouncedFileRefresh);
+                            }
+                        }
+                    });
+                }
+            });
+        }
+
+        private void copyPathToSystemClipboard(Context context, File file) {
+            if (context == null || file == null) return;
+            try {
+                ClipboardManager cm = (ClipboardManager) context.getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm != null) {
+                    cm.setPrimaryClip(ClipData.newPlainText("File path", file.getAbsolutePath()));
+                    Toast.makeText(context, "Path copied", Toast.LENGTH_SHORT).show();
+                }
+            } catch (Throwable ignored) {}
+        }
+
         private void showSelectionContextMenu(final Context context, View anchor, final List<DesktopShortcutItem> selected) {
             if (selected == null || selected.isEmpty()) return;
             if (selected.size() > 1) {
                 boolean anyReal = false;
+                boolean anyFileBacked = false;
                 for (DesktopShortcutItem it : selected) {
-                    if (it.isFileEntry) {
-                        anyReal = true;
-                        break;
-                    }
+                    if (it.isFileEntry) anyReal = true;
+                    if (it.backingFile != null) anyFileBacked = true;
                 }
                 List<DesktopMenuItem> items = new ArrayList<DesktopMenuItem>();
                 items.add(new DesktopMenuItem("Open selected (" + selected.size() + ")", new Runnable() {
@@ -3423,12 +3918,32 @@ public final class LauncherCustomDesktopHook {
                         launchItems(context, selected, isFreeformLaunchDesktop(context));
                     }
                 }));
+                if (anyFileBacked && isFileBasedDesktop(context)) {
+                    items.add(new DesktopMenuItem("Copy (" + selected.size() + ")", new Runnable() {
+                        @Override
+                        public void run() {
+                            copyOrCutItemsToClipboard(context, selected, false);
+                        }
+                    }));
+                    items.add(new DesktopMenuItem("Cut (" + selected.size() + ")", new Runnable() {
+                        @Override
+                        public void run() {
+                            copyOrCutItemsToClipboard(context, selected, true);
+                        }
+                    }));
+                    items.add(new DesktopMenuItem("Duplicate (" + selected.size() + ")", new Runnable() {
+                        @Override
+                        public void run() {
+                            duplicateDesktopItems(context, selected);
+                        }
+                    }));
+                }
                 items.add(new DesktopMenuItem(
                         (anyReal ? "Delete selected (" : "Remove selected (") + selected.size() + ")",
                         new Runnable() {
                             @Override
                             public void run() {
-                                confirmAndDeleteOrRemoveSelection(context, selected);
+                                confirmAndDeleteOrRemoveSelection(context, selected, false);
                             }
                         }));
                 items.add(new DesktopMenuItem("Select all", new Runnable() {
@@ -3455,7 +3970,15 @@ public final class LauncherCustomDesktopHook {
                     launchShortcut(context, item, false);
                 }
             }));
-            if (item.isFileEntry && !item.isDirectory && isTextLikeFile(item.backingFile, item.mimeType)) {
+            if (item.isFileEntry && !item.isDirectory && item.backingFile != null) {
+                items.add(new DesktopMenuItem("Open with\u2026", new Runnable() {
+                    @Override
+                    public void run() {
+                        openFileEntryWithChooser(context, item.backingFile, item.mimeType, isFreeformLaunchDesktop(context));
+                    }
+                }));
+            }
+            if (item.isFileEntry && !item.isDirectory && DesktopFileOps.isTextLikeFile(item.backingFile, item.mimeType)) {
                 items.add(new DesktopMenuItem("Quick view / edit text", new Runnable() {
                     @Override
                     public void run() {
@@ -3472,13 +3995,39 @@ public final class LauncherCustomDesktopHook {
                 }));
             }
             if (item.backingFile != null) {
+                if (isFileBasedDesktop(context)) {
+                    items.add(new DesktopMenuItem("Copy", new Runnable() {
+                        @Override
+                        public void run() {
+                            copyOrCutItemsToClipboard(context, Collections.singletonList(item), false);
+                        }
+                    }));
+                    items.add(new DesktopMenuItem("Cut", new Runnable() {
+                        @Override
+                        public void run() {
+                            copyOrCutItemsToClipboard(context, Collections.singletonList(item), true);
+                        }
+                    }));
+                    items.add(new DesktopMenuItem("Duplicate", new Runnable() {
+                        @Override
+                        public void run() {
+                            duplicateDesktopItems(context, Collections.singletonList(item));
+                        }
+                    }));
+                    items.add(new DesktopMenuItem("Copy path", new Runnable() {
+                        @Override
+                        public void run() {
+                            copyPathToSystemClipboard(context, item.backingFile);
+                        }
+                    }));
+                }
                 items.add(new DesktopMenuItem("Rename", new Runnable() {
                     @Override
                     public void run() {
                         postDelayed(new Runnable() {
                             @Override
                             public void run() {
-                                startInlineRename(context, item);
+                                startInlineRename(context, item, 0);
                             }
                         }, 40L);
                     }
@@ -3489,7 +4038,7 @@ public final class LauncherCustomDesktopHook {
                     new Runnable() {
                         @Override
                         public void run() {
-                            confirmAndDeleteOrRemoveSelection(context, Collections.singletonList(item));
+                            confirmAndDeleteOrRemoveSelection(context, Collections.singletonList(item), false);
                         }
                     }));
             if (!item.isCustomShortcut && !item.isFileEntry && item.component != null) {
@@ -3500,7 +4049,7 @@ public final class LauncherCustomDesktopHook {
                             Intent uninstall = new Intent(Intent.ACTION_DELETE,
                                     Uri.fromParts("package", item.component.getPackageName(), null));
                             uninstall.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                            context.startActivity(uninstall);
+                            context.startActivity(uninstall, makeLaunchOptions(context, true).toBundle());
                         } catch (Throwable ignored) {}
                     }
                 }));
@@ -3535,7 +4084,7 @@ public final class LauncherCustomDesktopHook {
 
         private void showEmptyDesktopMenu(float x, float y) {
             final Context context = getContext();
-            int[] slot = viewCoordsToGridSlot(x, y);
+            final int[] slot = viewCoordsToGridSlot(x, y);
             mPendingAddCol = slot[0];
             mPendingAddRow = slot[1];
             View anchor = prepareAnchorAt(x, y);
@@ -3562,6 +4111,14 @@ public final class LauncherCustomDesktopHook {
                     }));
                 }
                 items.add(new DesktopMenuItem("New", newSubItems));
+                if (hasDesktopClipboardFiles()) {
+                    items.add(new DesktopMenuItem(sClipboardCut ? "Paste (Move)" : "Paste", new Runnable() {
+                        @Override
+                        public void run() {
+                            pasteClipboardToDesktop(context, slot[0], slot[1]);
+                        }
+                    }));
+                }
                 items.add(new DesktopMenuItem("Open Desktop folder in My Files", new Runnable() {
                     @Override
                     public void run() {
@@ -3579,13 +4136,38 @@ public final class LauncherCustomDesktopHook {
                             toggleDesktopFreePlacement(context, !freePlacement);
                         }
                     }));
-            items.add(new DesktopMenuItem("Sort icons by name (A–Z)", new Runnable() {
+            List<DesktopMenuItem> sortSubItems = new ArrayList<DesktopMenuItem>();
+            sortSubItems.add(new DesktopMenuItem("Name (A–Z)", new Runnable() {
                 @Override
                 public void run() {
-                    sortShortcutsAlphabetically(context);
-                    rebuildGrid();
+                    sortShortcutsBy(context, SORT_NAME);
+                    rebuildGridAsync();
                 }
             }));
+            if (fileBased) {
+                sortSubItems.add(new DesktopMenuItem("Date modified (Newest)", new Runnable() {
+                    @Override
+                    public void run() {
+                        sortShortcutsBy(context, SORT_DATE);
+                        rebuildGridAsync();
+                    }
+                }));
+                sortSubItems.add(new DesktopMenuItem("Size (Largest)", new Runnable() {
+                    @Override
+                    public void run() {
+                        sortShortcutsBy(context, SORT_SIZE);
+                        rebuildGridAsync();
+                    }
+                }));
+                sortSubItems.add(new DesktopMenuItem("Type", new Runnable() {
+                    @Override
+                    public void run() {
+                        sortShortcutsBy(context, SORT_TYPE);
+                        rebuildGridAsync();
+                    }
+                }));
+            }
+            items.add(new DesktopMenuItem("Sort by", sortSubItems));
             items.add(new DesktopMenuItem("Select all", new Runnable() {
                 @Override
                 public void run() {
@@ -3658,9 +4240,11 @@ public final class LauncherCustomDesktopHook {
                 }
             });
             DisplayMetrics dm = context.getResources().getDisplayMetrics();
+            int hostW = getWidth() > 0 ? getWidth() : dm.widthPixels;
+            int hostH = getHeight() > 0 ? getHeight() : dm.heightPixels;
             int margin = dpToPx(context, 8);
-            int maxX = Math.max(margin, dm.widthPixels - mainPopup.getWidth() - margin);
-            int maxY = Math.max(margin, dm.heightPixels - mainPopup.getHeight() - margin);
+            int maxX = Math.max(margin, hostW - mainPopup.getWidth() - margin);
+            int maxY = Math.max(margin, hostH - mainPopup.getHeight() - margin);
             int posX = Math.max(margin, Math.min(anchorLoc[0], maxX));
             int posY = Math.max(margin, Math.min(anchorLoc[1], maxY));
             try {
@@ -3757,18 +4341,24 @@ public final class LauncherCustomDesktopHook {
                         subHolder[0] = subPopup;
                         int[] rowLoc = new int[2];
                         int[] cardLoc = new int[2];
+                        int[] hostLoc = new int[2];
                         row.getLocationOnScreen(rowLoc);
                         card.getLocationOnScreen(cardLoc);
+                        ClassicDexDesktopView.this.getLocationOnScreen(hostLoc);
+                        int relCardX = cardLoc[0] - hostLoc[0];
+                        int relRowY = rowLoc[1] - hostLoc[1];
                         DisplayMetrics dm = context.getResources().getDisplayMetrics();
+                        int hostW = getWidth() > 0 ? getWidth() : dm.widthPixels;
+                        int hostH = getHeight() > 0 ? getHeight() : dm.heightPixels;
                         int margin = dpToPx(context, 8);
                         int overlap = dpToPx(context, 2);
-                        int rightX = cardLoc[0] + card.getWidth() - overlap;
-                        int leftX = cardLoc[0] - subPopup.getWidth() + overlap;
-                        int subX = (rightX + subPopup.getWidth() <= dm.widthPixels - margin)
+                        int rightX = relCardX + card.getWidth() - overlap;
+                        int leftX = relCardX - subPopup.getWidth() + overlap;
+                        int subX = (rightX + subPopup.getWidth() <= hostW - margin)
                                 ? rightX
                                 : Math.max(margin, leftX);
-                        int maxSubY = Math.max(margin, dm.heightPixels - subPopup.getHeight() - margin);
-                        int subY = Math.max(margin, Math.min(rowLoc[1] - padV, maxSubY));
+                        int maxSubY = Math.max(margin, hostH - subPopup.getHeight() - margin);
+                        int subY = Math.max(margin, Math.min(relRowY - padV, maxSubY));
                         try {
                             subPopup.showAtLocation(windowTokenAnchor, Gravity.NO_GRAVITY, subX, subY);
                         } catch (Throwable t) {
@@ -3845,7 +4435,7 @@ public final class LauncherCustomDesktopHook {
             popup.setHeight(panelH);
             popup.setFocusable(focusable);
             popup.setOutsideTouchable(focusable);
-            popup.setBackgroundDrawable(cardBg);
+            popup.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
             popup.setElevation(dpToPx(context, 10));
             return popup;
         }
@@ -3899,7 +4489,7 @@ public final class LauncherCustomDesktopHook {
                     : (customFileName != null && !customFileName.trim().isEmpty()
                             ? customFileName.trim()
                             : "New Text Document.txt");
-            File target = uniqueChildFile(dir, baseName);
+            File target = DesktopFileOps.uniqueChildFile(dir, baseName);
             boolean ok = false;
             try {
                 ok = folder ? target.mkdirs() : target.createNewFile();
@@ -3934,7 +4524,7 @@ public final class LauncherCustomDesktopHook {
                     @Override
                     public void run() {
                         if (isAttachedToWindow()) {
-                            startInlineRename(context, createdItem);
+                            startInlineRename(context, createdItem, 0);
                         }
                     }
                 }, 60L);
@@ -3954,51 +4544,48 @@ public final class LauncherCustomDesktopHook {
 
         private void adjustInlineEditorForIme(Context context, EditText editor) {
             if (editor == null || !editor.isAttachedToWindow()) return;
-            if (Build.VERSION.SDK_INT >= 30) {
-                try {
-                    WindowInsets wi = getRootWindowInsets();
-                    if (wi != null) {
-                        Class<?> typeClass = Class.forName("android.view.WindowInsets$Type");
-                        int imeMask = (Integer) typeClass.getMethod("ime").invoke(null);
-                        Object imeInsets = XposedHelpers.callMethod(wi, "getInsets", imeMask);
-                        int imeBottom = XposedHelpers.getIntField(imeInsets, "bottom");
-                        if (imeBottom > 0) {
-                            int[] winLoc = new int[2];
-                            getLocationInWindow(winLoc);
-                            View root = getRootView();
-                            int rootH = (root != null && root.getHeight() > 0) ? root.getHeight() : getHeight();
-                            int visibleBottomInDesktop = (rootH - imeBottom) - winLoc[1] - dpToPx(context, 8);
-                            int editorBottom = editor.getTop() + editor.getHeight();
-                            if (visibleBottomInDesktop > 0 && editorBottom > visibleBottomInDesktop) {
-                                editor.setTranslationY(visibleBottomInDesktop - editorBottom);
-                                return;
-                            }
+            try {
+                WindowInsets wi = getRootWindowInsets();
+                if (wi != null) {
+                    int imeBottom = wi.getInsets(WindowInsets.Type.ime()).bottom;
+                    if (imeBottom > 0) {
+                        int[] winLoc = new int[2];
+                        getLocationInWindow(winLoc);
+                        View root = getRootView();
+                        int rootH = (root != null && root.getHeight() > 0) ? root.getHeight() : getHeight();
+                        int visibleBottomInDesktop = (rootH - imeBottom) - winLoc[1] - dpToPx(context, 8);
+                        int editorBottom = editor.getTop() + editor.getHeight();
+                        if (visibleBottomInDesktop > 0 && editorBottom > visibleBottomInDesktop) {
+                            editor.setTranslationY(visibleBottomInDesktop - editorBottom);
+                            return;
                         }
                     }
-                } catch (Throwable ignored) {}
-            }
+                }
+            } catch (Throwable ignored) {}
             editor.setTranslationY(0f);
         }
 
-        private void startInlineRename(final Context context, final DesktopShortcutItem item) {
+        private void startInlineRename(final Context context, final DesktopShortcutItem item, final int attempt) {
             if (context == null || item == null || item.backingFile == null) return;
             if (!isAttachedToWindow() || !isShown() || getWidth() == 0) return;
             if (mInlineRenameEditor != null) {
                 finishInlineRename(true);
             }
-            View cell = findCellByKey(item.storageKey);
+            final View cell = findCellByKey(item.storageKey);
             if (cell == null) return;
             TextView labelView = cell.findViewById(android.R.id.text1);
             if (labelView == null) return;
             if (cell.getWidth() == 0 || labelView.getHeight() == 0) {
-                cell.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        if (isAttachedToWindow() && cell.isAttachedToWindow()) {
-                            startInlineRename(context, item);
+                if (attempt < 3) {
+                    cell.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (isAttachedToWindow() && cell.isAttachedToWindow()) {
+                                startInlineRename(context, item, attempt + 1);
+                            }
                         }
-                    }
-                });
+                    });
+                }
                 return;
             }
 
@@ -4143,22 +4730,20 @@ public final class LauncherCustomDesktopHook {
                 }
             });
 
-            if (Build.VERSION.SDK_INT >= 30) {
-                editor.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
-                    @Override
-                    public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
-                        post(new Runnable() {
-                            @Override
-                            public void run() {
-                                if (mInlineRenameEditor == editor) {
-                                    adjustInlineEditorForIme(context, editor);
-                                }
+            editor.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+                @Override
+                public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                    post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (mInlineRenameEditor == editor) {
+                                adjustInlineEditorForIme(context, editor);
                             }
-                        });
-                        return v.onApplyWindowInsets(insets);
-                    }
-                });
-            }
+                        }
+                    });
+                    return v.onApplyWindowInsets(insets);
+                }
+            });
             editor.addOnLayoutChangeListener(new OnLayoutChangeListener() {
                 @Override
                 public void onLayoutChange(View v, int l, int t, int r, int b, int ol, int ot, int or, int ob) {
@@ -4235,14 +4820,15 @@ public final class LauncherCustomDesktopHook {
                 if (commit && item != null && item.backingFile != null) {
                     String newName = rawText.replace("\r", "").replace("\n", " ").trim();
                     if (!TextUtils.isEmpty(newName) && !newName.equals(initialName)) {
-                        if (newName.contains("/") || newName.startsWith(".")) {
-                            Toast.makeText(context, "Invalid name", Toast.LENGTH_SHORT).show();
+                        if (!DesktopFileOps.isValidUserFileName(newName)) {
+                            Toast.makeText(context, "Invalid name (avoid \\ / : * ? \" < > | or leading/trailing dots)", Toast.LENGTH_SHORT).show();
                         } else {
                             String newKey = renameFileBasedItem(context, item, newName);
                             if (newKey != null) {
                                 mSelectedKeys.remove(item.storageKey);
                                 mSelectedKeys.add(newKey);
                                 mSelectionAnchorKey = newKey;
+                                mUiHandler.removeCallbacks(mDebouncedFileRefresh);
                                 rebuildGrid();
                             } else {
                                 Toast.makeText(context, "Rename failed (name may already exist)", Toast.LENGTH_SHORT).show();
@@ -4264,7 +4850,7 @@ public final class LauncherCustomDesktopHook {
             sb.append("Type: ").append(item.isDirectory ? "Folder" : (item.isFileEntry ? item.mimeType : "DeX+ Shortcut (.dexsc)")).append('\n');
             sb.append("Path: ").append(f.getAbsolutePath()).append('\n');
             if (!item.isDirectory) {
-                sb.append("Size: ").append(formatByteSize(f.length())).append('\n');
+                sb.append("Size: ").append(DesktopFileOps.formatByteSize(f.length())).append('\n');
             } else {
                 File[] children = f.listFiles();
                 sb.append("Items: ").append(children != null ? children.length : 0).append('\n');
@@ -4509,31 +5095,64 @@ public final class LauncherCustomDesktopHook {
         return dir;
     }
 
-    private static String sanitizeFileName(String name) {
-        if (TextUtils.isEmpty(name)) return "Shortcut";
-        String cleaned = name.replaceAll("[\\\\/:*?\"<>|\r\n]", "_").trim();
-        while (cleaned.startsWith(".")) {
-            cleaned = cleaned.substring(1).trim();
+    private static String buildItemTooltip(DesktopShortcutItem item) {
+        if (item == null) return null;
+        if (item.backingFile == null) {
+            return item.label;
         }
-        return cleaned.isEmpty() ? "Shortcut" : cleaned;
+        StringBuilder sb = new StringBuilder();
+        sb.append(item.label);
+        if (item.isFileEntry && !item.isDirectory) {
+            sb.append('\n').append(DesktopFileOps.formatByteSize(item.backingFile.length()));
+            long mod = item.backingFile.lastModified();
+            if (mod > 0L) {
+                sb.append(" \u00B7 ").append(DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(new Date(mod)));
+            }
+        } else if (item.isDirectory) {
+            sb.append("\nFolder");
+        }
+        return sb.toString();
     }
 
-    private static File uniqueChildFile(File dir, String desiredName) {
-        File candidate = new File(dir, desiredName);
-        if (!candidate.exists()) return candidate;
-        int dot = desiredName.lastIndexOf('.');
-        String base = dot > 0 ? desiredName.substring(0, dot) : desiredName;
-        String ext = dot > 0 ? desiredName.substring(dot) : "";
-        for (int i = 2; i < 1000; i++) {
-            candidate = new File(dir, base + " (" + i + ")" + ext);
-            if (!candidate.exists()) return candidate;
+    private static Bitmap getShortcutBadgeBitmap() {
+        Bitmap bmp = sShortcutBadgeBitmap;
+        if (bmp != null && !bmp.isRecycled()) {
+            return bmp;
         }
-        return new File(dir, base + "_" + System.currentTimeMillis() + ext);
+        int s = 48;
+        bmp = Bitmap.createBitmap(s, s, Bitmap.Config.ARGB_8888);
+        Canvas c = new Canvas(bmp);
+        Paint bg = new Paint(Paint.ANTI_ALIAS_FLAG);
+        bg.setColor(Color.argb(230, 248, 250, 252));
+        RectF r = new RectF(4, 4, s - 4, s - 4);
+        c.drawRoundRect(r, 10, 10, bg);
+
+        Paint border = new Paint(Paint.ANTI_ALIAS_FLAG);
+        border.setStyle(Paint.Style.STROKE);
+        border.setStrokeWidth(2.5f);
+        border.setColor(Color.argb(180, 15, 23, 42));
+        c.drawRoundRect(r, 10, 10, border);
+
+        Paint arrow = new Paint(Paint.ANTI_ALIAS_FLAG);
+        arrow.setColor(Color.rgb(37, 99, 235));
+        arrow.setStyle(Paint.Style.STROKE);
+        arrow.setStrokeWidth(4.5f);
+        arrow.setStrokeCap(Paint.Cap.ROUND);
+        arrow.setStrokeJoin(Paint.Join.ROUND);
+        Path p = new Path();
+        p.moveTo(s * 0.30f, s * 0.70f);
+        p.lineTo(s * 0.68f, s * 0.32f);
+        p.moveTo(s * 0.44f, s * 0.32f);
+        p.lineTo(s * 0.68f, s * 0.32f);
+        p.lineTo(s * 0.68f, s * 0.56f);
+        c.drawPath(p, arrow);
+        sShortcutBadgeBitmap = bmp;
+        return bmp;
     }
 
     private static List<String> readSavedKeyOrder(Context context) {
         if (isFileBasedDesktop(context)) {
-            return readLinesFile(new File(getDesktopDirectory(context), DOTFILE_ORDER));
+            return DesktopFileOps.readLinesFile(new File(getDesktopDirectory(context), DOTFILE_ORDER));
         }
         SharedPreferences prefs = getDesktopPrefs(context);
         String raw = prefs.getString(KEY_SHORTCUT_LIST, "");
@@ -4549,49 +5168,14 @@ public final class LauncherCustomDesktopHook {
         return keys;
     }
 
-    private static List<String> readLinesFile(File file) {
-        List<String> lines = new ArrayList<>();
-        if (file == null || !file.exists()) return lines;
-        Set<String> seen = new LinkedHashSet<>();
-        try (BufferedReader br = new BufferedReader(
-                new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = br.readLine()) != null) {
-                String trimmed = line.trim();
-                if (!trimmed.isEmpty() && seen.add(trimmed)) {
-                    lines.add(trimmed);
-                }
-            }
-        } catch (Throwable ignored) {}
-        return lines;
-    }
-
-    private static void writeLinesFile(File file, Iterable<String> lines) {
-        if (file == null) return;
-        File parent = file.getParentFile();
-        if (parent != null && !parent.exists()) {
-            //noinspection ResultOfMethodCallIgnored
-            parent.mkdirs();
-        }
-        try (BufferedWriter bw = new BufferedWriter(
-                new OutputStreamWriter(new FileOutputStream(file), StandardCharsets.UTF_8))) {
-            for (String line : lines) {
-                if (!TextUtils.isEmpty(line)) {
-                    bw.write(line);
-                    bw.newLine();
-                }
-            }
-        } catch (Throwable ignored) {}
-    }
-
-    private static List<DesktopShortcutItem> loadDesktopShortcuts(Context context, int maxCount) {
+    private static List<DesktopShortcutItem> loadDesktopShortcuts(Context context) {
         if (isFileBasedDesktop(context)) {
-            return loadFileBasedDesktopItems(context, maxCount);
+            return loadFileBasedDesktopItems(context);
         }
-        return loadPrefsDesktopShortcuts(context, maxCount);
+        return loadPrefsDesktopShortcuts(context);
     }
 
-    private static List<DesktopShortcutItem> loadPrefsDesktopShortcuts(Context context, int maxCount) {
+    private static List<DesktopShortcutItem> loadPrefsDesktopShortcuts(Context context) {
         SharedPreferences prefs = getDesktopPrefs(context);
         String savedRaw = prefs.getString(KEY_SHORTCUT_LIST, null);
         PackageManager pm = context.getPackageManager();
@@ -4655,36 +5239,38 @@ public final class LauncherCustomDesktopHook {
         return result;
     }
 
-    private static List<DesktopShortcutItem> loadFileBasedDesktopItems(Context context, int maxCount) {
+    private static List<DesktopShortcutItem> loadFileBasedDesktopItems(Context context) {
         synchronized (FILE_DESKTOP_IO_LOCK) {
             File dir = getDesktopDirectory(context);
             File initMarker = new File(dir, DOTFILE_INIT);
             if (!initMarker.exists()) {
-                seedFileDesktopDefaults(context, dir, maxCount);
+                seedFileDesktopDefaults(context, dir);
             }
 
             File[] rawFiles = dir.listFiles();
+            if (rawFiles == null) {
+                // Storage unreadable or permission revoked — do NOT wipe saved order/layout!
+                return new ArrayList<DesktopShortcutItem>();
+            }
             Map<String, DesktopShortcutItem> byKey = new HashMap<>();
             List<DesktopShortcutItem> discovered = new ArrayList<>();
-            if (rawFiles != null) {
-                Arrays.sort(rawFiles, new Comparator<File>() {
-                    @Override
-                    public int compare(File a, File b) {
-                        if (a.isDirectory() != b.isDirectory()) return a.isDirectory() ? -1 : 1;
-                        return a.getName().compareToIgnoreCase(b.getName());
-                    }
-                });
-                for (File f : rawFiles) {
-                    if (f == null || f.getName().startsWith(".")) continue;
-                    DesktopShortcutItem item = buildFileDesktopItem(context, f);
-                    if (item != null) {
-                        byKey.put(item.storageKey, item);
-                        discovered.add(item);
-                    }
+            Arrays.sort(rawFiles, new Comparator<File>() {
+                @Override
+                public int compare(File a, File b) {
+                    if (a.isDirectory() != b.isDirectory()) return a.isDirectory() ? -1 : 1;
+                    return a.getName().compareToIgnoreCase(b.getName());
+                }
+            });
+            for (File f : rawFiles) {
+                if (f == null || f.getName().startsWith(".")) continue;
+                DesktopShortcutItem item = buildFileDesktopItem(context, f);
+                if (item != null) {
+                    byKey.put(item.storageKey, item);
+                    discovered.add(item);
                 }
             }
 
-            List<String> savedOrder = readLinesFile(new File(dir, DOTFILE_ORDER));
+            List<String> savedOrder = DesktopFileOps.readLinesFile(new File(dir, DOTFILE_ORDER));
             List<DesktopShortcutItem> result = new ArrayList<>();
             Set<String> finalOrder = new LinkedHashSet<>();
             for (String k : savedOrder) {
@@ -4701,13 +5287,13 @@ public final class LauncherCustomDesktopHook {
                 }
             }
             if (orderChanged) {
-                writeLinesFile(new File(dir, DOTFILE_ORDER), finalOrder);
+                DesktopFileOps.writeLinesFile(new File(dir, DOTFILE_ORDER), finalOrder);
             }
             return result;
         }
     }
 
-    private static void seedFileDesktopDefaults(Context context, File dir, int maxCount) {
+    private static void seedFileDesktopDefaults(Context context, File dir) {
         try {
             boolean hasAnyDexsc = false;
             File[] existingFiles = dir.listFiles();
@@ -4741,7 +5327,7 @@ public final class LauncherCustomDesktopHook {
                     }
                 }
                 if (!initialOrder.isEmpty()) {
-                    writeLinesFile(new File(dir, DOTFILE_ORDER), initialOrder);
+                    DesktopFileOps.writeLinesFile(new File(dir, DOTFILE_ORDER), initialOrder);
                 }
             }
             //noinspection ResultOfMethodCallIgnored
@@ -4754,8 +5340,8 @@ public final class LauncherCustomDesktopHook {
     private static void importNonFileShortcutsToFileDesktop(Context context) {
         if (context == null) return;
         File dir = getDesktopDirectory(context);
-        List<DesktopShortcutItem> legacyItems = loadPrefsDesktopShortcuts(context, 200);
-        List<DesktopShortcutItem> existingItems = loadFileBasedDesktopItems(context, 200);
+        List<DesktopShortcutItem> legacyItems = loadPrefsDesktopShortcuts(context);
+        List<DesktopShortcutItem> existingItems = loadFileBasedDesktopItems(context);
 
         Set<String> existingComponents = new HashSet<>();
         Set<String> existingIntents = new HashSet<>();
@@ -4767,7 +5353,7 @@ public final class LauncherCustomDesktopHook {
             }
         }
 
-        List<String> order = readLinesFile(new File(dir, DOTFILE_ORDER));
+        List<String> order = DesktopFileOps.readLinesFile(new File(dir, DOTFILE_ORDER));
         int imported = 0;
         for (DesktopShortcutItem item : legacyItems) {
             if (item.component != null && existingComponents.contains(item.component.flattenToString())) {
@@ -4788,8 +5374,7 @@ public final class LauncherCustomDesktopHook {
             }
         }
         if (imported > 0) {
-            writeLinesFile(new File(dir, DOTFILE_ORDER), order);
-            // Ensure init marker exists so seed doesn't overwrite later
+            DesktopFileOps.writeLinesFile(new File(dir, DOTFILE_ORDER), order);
             try {
                 //noinspection ResultOfMethodCallIgnored
                 new File(dir, DOTFILE_INIT).createNewFile();
@@ -4817,8 +5402,8 @@ public final class LauncherCustomDesktopHook {
                     key, null, null, "", name, createFolderIcon(context),
                     false, true, f, true, "vnd.android.document/directory");
         }
-        String ext = getFileExtension(name);
-        String mime = guessMimeType(ext);
+        String ext = DesktopFileOps.getFileExtension(name);
+        String mime = DesktopFileOps.guessMimeType(ext);
         Drawable icon = createFileTypeIcon(context, ext, mime);
         return new DesktopShortcutItem(
                 key, null, null, "", name, icon,
@@ -4838,8 +5423,8 @@ public final class LauncherCustomDesktopHook {
             String safeLabel = !TextUtils.isEmpty(label) ? label.replace('\n', ' ').trim() : "Shortcut";
             File outFile = existingTargetFile;
             if (outFile == null) {
-                String base = sanitizeFileName(safeLabel);
-                outFile = uniqueChildFile(dir, base + DEXSC_EXT);
+                String base = DesktopFileOps.sanitizeFileName(safeLabel);
+                outFile = DesktopFileOps.uniqueChildFile(dir, base + DEXSC_EXT);
             }
             StringBuilder sb = new StringBuilder();
             sb.append("[DexShortcut]\n");
@@ -4864,10 +5449,10 @@ public final class LauncherCustomDesktopHook {
                     sb.append("icon=").append(b64).append('\n');
                 }
             }
-            try (BufferedWriter bw = new BufferedWriter(
-                    new OutputStreamWriter(new FileOutputStream(outFile), StandardCharsets.UTF_8))) {
-                bw.write(sb.toString());
+            if (!DesktopFileOps.atomicWriteUtf8(outFile, sb.toString())) {
+                return null;
             }
+            sDexscCache.remove(outFile.getAbsolutePath());
             return outFile;
         } catch (Throwable t) {
             XposedBridge.log(ModConfig.TAG + ": writeDexscShortcutFile error: " + t);
@@ -4921,7 +5506,7 @@ public final class LauncherCustomDesktopHook {
                     opts.inJustDecodeBounds = true;
                     BitmapFactory.decodeByteArray(raw, 0, raw.length, opts);
                     int sample = 1;
-                    while ((opts.outWidth / sample) > 256 && (opts.outHeight / sample) > 256) {
+                    while ((opts.outWidth / sample) > 256 || (opts.outHeight / sample) > 256) {
                         sample *= 2;
                     }
                     opts.inJustDecodeBounds = false;
@@ -5030,23 +5615,29 @@ public final class LauncherCustomDesktopHook {
         boolean isDexsc = oldFile.getName().toLowerCase(Locale.ROOT).endsWith(DEXSC_EXT);
         String targetFileName;
         if (isDexsc) {
-            String cleanBase = sanitizeFileName(stripKnownExtension(newName, DEXSC_EXT));
+            String cleanBase = DesktopFileOps.sanitizeFileName(stripKnownExtension(newName, DEXSC_EXT));
             targetFileName = cleanBase + DEXSC_EXT;
         } else {
             targetFileName = newName;
         }
 
         File newFile = new File(dir, targetFileName);
-        if (!newFile.equals(oldFile) && newFile.exists()) {
+        boolean caseOnlyRename = oldFile.getName().equalsIgnoreCase(targetFileName)
+                && !oldFile.getName().equals(targetFileName);
+        if (!newFile.equals(oldFile) && !caseOnlyRename && newFile.exists()) {
             return null;
         }
-        if (!newFile.equals(oldFile) && !oldFile.renameTo(newFile)) {
+        if (!newFile.equals(oldFile) && !DesktopFileOps.moveFileOrDirectory(oldFile, newFile)) {
             return null;
         }
+        sDexscCache.remove(oldFile.getAbsolutePath());
+        sDexscCache.remove(newFile.getAbsolutePath());
         if (isDexsc) {
             String displayName = stripKnownExtension(newName, DEXSC_EXT);
             writeDexscShortcutFile(context, dir, newFile, displayName, item.component, item.customIntent, item.getPackageName(), item.icon);
         }
+        DesktopFileOps.notifyMediaScannerPaths(context, Arrays.asList(
+                oldFile.getAbsolutePath(), newFile.getAbsolutePath()));
 
         String oldKey = item.storageKey;
         String newKey = FILE_ENTRY_PREFIX + newFile.getName();
@@ -5073,45 +5664,6 @@ public final class LauncherCustomDesktopHook {
             }
         }
         return newKey;
-    }
-
-    private static String getFileExtension(String filename) {
-        if (TextUtils.isEmpty(filename)) return "";
-        int dot = filename.lastIndexOf('.');
-        if (dot <= 0 || dot >= filename.length() - 1) return "";
-        return filename.substring(dot + 1).toLowerCase(Locale.ROOT);
-    }
-
-    private static String guessMimeType(String ext) {
-        if (TextUtils.isEmpty(ext)) return "application/octet-stream";
-        String mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
-        if (!TextUtils.isEmpty(mime)) return mime;
-        if ("mkv".equals(ext) || "webm".equals(ext) || "avi".equals(ext) || "mov".equals(ext) || "mp4".equals(ext)) return "video/*";
-        if ("jpg".equals(ext) || "jpeg".equals(ext) || "png".equals(ext) || "webp".equals(ext) || "gif".equals(ext)) return "image/*";
-        if ("mp3".equals(ext) || "flac".equals(ext) || "wav".equals(ext) || "m4a".equals(ext) || "ogg".equals(ext)) return "audio/*";
-        if ("md".equals(ext) || "log".equals(ext) || "json".equals(ext) || "ini".equals(ext) || "sh".equals(ext)
-                || "py".equals(ext) || "java".equals(ext) || "kt".equals(ext) || "js".equals(ext) || "csv".equals(ext)) return "text/plain";
-        if ("apk".equals(ext)) return "application/vnd.android.package-archive";
-        if ("pdf".equals(ext)) return "application/pdf";
-        if ("zip".equals(ext) || "rar".equals(ext) || "7z".equals(ext)) return "application/zip";
-        return "application/octet-stream";
-    }
-
-    private static boolean isTextLikeFile(File f, String mime) {
-        if (mime != null && mime.startsWith("text/")) return true;
-        if (f == null) return false;
-        String ext = getFileExtension(f.getName());
-        return "txt".equals(ext) || "md".equals(ext) || "log".equals(ext) || "json".equals(ext)
-                || "xml".equals(ext) || "ini".equals(ext) || "cfg".equals(ext) || "csv".equals(ext)
-                || "sh".equals(ext) || "py".equals(ext) || "java".equals(ext) || "kt".equals(ext)
-                || "js".equals(ext) || "yml".equals(ext) || "yaml".equals(ext);
-    }
-
-    private static String formatByteSize(long bytes) {
-        if (bytes < 1024L) return bytes + " B";
-        if (bytes < 1024L * 1024L) return String.format(Locale.US, "%.1f KB", bytes / 1024.0);
-        if (bytes < 1024L * 1024L * 1024L) return String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0));
-        return String.format(Locale.US, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0));
     }
 
     private static Drawable createFolderIcon(Context context) {
@@ -5277,7 +5829,7 @@ public final class LauncherCustomDesktopHook {
             final int iconSizePx) {
         if (item == null || item.backingFile == null || iconView == null) return;
         final String mime = item.mimeType != null ? item.mimeType : "";
-        final String ext = getFileExtension(item.backingFile.getName());
+        final String ext = DesktopFileOps.getFileExtension(item.backingFile.getName());
         final boolean isImage = mime.startsWith("image/");
         final boolean isVideo = mime.startsWith("video/");
         final boolean isApk = "apk".equals(ext) || "application/vnd.android.package-archive".equals(mime);
@@ -5304,7 +5856,7 @@ public final class LauncherCustomDesktopHook {
                         opts.inJustDecodeBounds = true;
                         BitmapFactory.decodeFile(f.getAbsolutePath(), opts);
                         int sample = 1;
-                        while ((opts.outWidth / sample) > targetPx * 2 && (opts.outHeight / sample) > targetPx * 2) {
+                        while ((opts.outWidth / sample) > targetPx * 2 || (opts.outHeight / sample) > targetPx * 2) {
                             sample *= 2;
                         }
                         opts.inJustDecodeBounds = false;
@@ -5350,10 +5902,10 @@ public final class LauncherCustomDesktopHook {
                 if (generated != null && !generated.isRecycled()) {
                     sThumbCache.put(cacheKey, generated);
                     final Bitmap ready = generated;
-                    new Handler(Looper.getMainLooper()).post(new Runnable() {
+                    sMainHandler.post(new Runnable() {
                         @Override
                         public void run() {
-                            if (item.storageKey.equals(iconView.getTag())) {
+                            if (iconView.isAttachedToWindow() && item.storageKey.equals(iconView.getTag())) {
                                 iconView.setImageDrawable(new BitmapDrawable(context.getResources(), ready));
                             }
                         }
@@ -5411,19 +5963,6 @@ public final class LauncherCustomDesktopHook {
         return out;
     }
 
-    private static boolean deleteRecursive(File target) {
-        if (target == null || !target.exists()) return false;
-        if (target.isDirectory()) {
-            File[] children = target.listFiles();
-            if (children != null) {
-                for (File child : children) {
-                    deleteRecursive(child);
-                }
-            }
-        }
-        return target.delete();
-    }
-
     private static String buildCustomShortcutStorageKey(String label, Intent intent) {
         String uri = intent.toUri(Intent.URI_INTENT_SCHEME);
         long hash = 1125899906842597L;
@@ -5459,7 +5998,7 @@ public final class LauncherCustomDesktopHook {
             String pkg) {
         if (isFileBasedDesktop(context)) {
             File dir = getDesktopDirectory(context);
-            List<DesktopShortcutItem> current = loadDesktopShortcuts(context, 200);
+            List<DesktopShortcutItem> current = loadDesktopShortcuts(context);
             String targetUri = intent != null ? intent.toUri(Intent.URI_INTENT_SCHEME) : "";
             for (DesktopShortcutItem existing : current) {
                 if (existing.isCustomShortcut && existing.customIntent != null && existing.backingFile != null
@@ -5484,15 +6023,10 @@ public final class LauncherCustomDesktopHook {
             File dir = getCustomShortcutDir(context);
             String fileId = sanitizeFileId(key);
             File metaFile = new File(dir, fileId + ".meta");
-            try (BufferedWriter bw = new BufferedWriter(
-                    new OutputStreamWriter(new FileOutputStream(metaFile), StandardCharsets.UTF_8))) {
-                bw.write(label != null ? label.replace('\n', ' ') : "Shortcut");
-                bw.newLine();
-                bw.write(intent.toUri(Intent.URI_INTENT_SCHEME));
-                bw.newLine();
-                bw.write(pkg != null ? pkg : "");
-                bw.newLine();
-            }
+            String meta = (label != null ? label.replace('\n', ' ') : "Shortcut") + "\n"
+                    + intent.toUri(Intent.URI_INTENT_SCHEME) + "\n"
+                    + (pkg != null ? pkg : "") + "\n";
+            DesktopFileOps.atomicWriteUtf8(metaFile, meta);
 
             if (icon != null) {
                 Bitmap bmp = drawableToBitmap(icon, 192);
@@ -5507,16 +6041,6 @@ public final class LauncherCustomDesktopHook {
             XposedBridge.log(ModConfig.TAG + ": saveAndAddCustomShortcut error: " + t);
         }
         return addShortcutToDesktop(context, key) ? key : null;
-    }
-
-    private static boolean saveAndAddCustomShortcut(
-            Context context,
-            String key,
-            String label,
-            Intent intent,
-            Drawable icon,
-            String pkg) {
-        return saveAndAddCustomShortcutWithKey(context, key, label, intent, icon, pkg) != null;
     }
 
     private static DesktopShortcutItem loadCustomShortcut(Context context, String key) {
@@ -5610,69 +6134,6 @@ public final class LauncherCustomDesktopHook {
         return ctx instanceof Activity ? (Activity) ctx : null;
     }
 
-    private static boolean isSameOrSubDirectory(File ancestor, File target) {
-        if (ancestor == null || target == null) return false;
-        try {
-            String ancPath = ancestor.getCanonicalPath();
-            String tgtPath = target.getCanonicalPath();
-            if (ancPath.equals(tgtPath)) return true;
-            String prefix = ancPath.endsWith("/") ? ancPath : (ancPath + "/");
-            return tgtPath.startsWith(prefix);
-        } catch (Throwable ignored) {
-            String ancPath = ancestor.getAbsolutePath();
-            String tgtPath = target.getAbsolutePath();
-            if (ancPath.equals(tgtPath)) return true;
-            String prefix = ancPath.endsWith("/") ? ancPath : (ancPath + "/");
-            return tgtPath.startsWith(prefix);
-        }
-    }
-
-    private static boolean moveFileOrDirectory(File src, File dest) {
-        if (src == null || dest == null || !src.exists()) return false;
-        if (src.equals(dest)) return true;
-        File destParent = dest.getParentFile();
-        if (destParent != null && !destParent.exists()) {
-            //noinspection ResultOfMethodCallIgnored
-            destParent.mkdirs();
-        }
-        if (src.renameTo(dest)) {
-            return true;
-        }
-        if (copyFileOrDirectory(src, dest)) {
-            deleteRecursive(src);
-            return true;
-        }
-        return false;
-    }
-
-    private static boolean copyFileOrDirectory(File src, File dest) {
-        if (src == null || dest == null || !src.exists()) return false;
-        if (src.isDirectory()) {
-            if (!dest.exists() && !dest.mkdirs()) return false;
-            File[] children = src.listFiles();
-            if (children != null) {
-                for (File child : children) {
-                    if (!copyFileOrDirectory(child, new File(dest, child.getName()))) {
-                        return false;
-                    }
-                }
-            }
-            return true;
-        }
-        try (InputStream in = new FileInputStream(src);
-             OutputStream out = new FileOutputStream(dest)) {
-            byte[] buf = new byte[16384];
-            int n;
-            while ((n = in.read(buf)) >= 0) {
-                out.write(buf, 0, n);
-            }
-            return true;
-        } catch (Throwable t) {
-            XposedBridge.log(ModConfig.TAG + ": copyFileOrDirectory error: " + t);
-            return false;
-        }
-    }
-
     private static File resolveLocalFileFromText(CharSequence text) {
         if (text == null) return null;
         String s = text.toString().trim();
@@ -5682,13 +6143,13 @@ public final class LauncherCustomDesktopHook {
                 String p = Uri.parse(s).getPath();
                 if (!TextUtils.isEmpty(p)) {
                     File f = new File(p);
-                    if (f.exists()) return f;
+                    if (f.exists() && DesktopFileOps.isWithinSharedExternalStorage(f)) return f;
                 }
             } catch (Throwable ignored) {}
         }
         if (s.startsWith("/storage/") || s.startsWith("/sdcard/")) {
             File f = new File(s);
-            if (f.exists()) return f;
+            if (f.exists() && DesktopFileOps.isWithinSharedExternalStorage(f)) return f;
         }
         return null;
     }
@@ -5700,7 +6161,7 @@ public final class LauncherCustomDesktopHook {
             String p = uri.getPath();
             if (!TextUtils.isEmpty(p)) {
                 File f = new File(p);
-                if (f.exists()) return f;
+                if (f.exists() && DesktopFileOps.isWithinSharedExternalStorage(f)) return f;
             }
             return null;
         }
@@ -5714,12 +6175,12 @@ public final class LauncherCustomDesktopHook {
         if ("com.sec.android.app.myfiles.FileProvider".equals(authority) && !TextUtils.isEmpty(path)) {
             if (path.startsWith("/external/")) {
                 File f = new File("/" + path.substring("/external/".length()));
-                if (f.exists()) return f;
+                if (f.exists() && DesktopFileOps.isWithinSharedExternalStorage(f)) return f;
             } else if (path.startsWith("/device_storage/")) {
                 File extParent = Environment.getExternalStorageDirectory().getParentFile();
                 if (extParent != null) {
                     File f = new File(extParent, path.substring("/device_storage/".length()));
-                    if (f.exists()) return f;
+                    if (f.exists() && DesktopFileOps.isWithinSharedExternalStorage(f)) return f;
                 }
             }
         }
@@ -5745,7 +6206,7 @@ public final class LauncherCustomDesktopHook {
                             ? Environment.getExternalStorageDirectory()
                             : new File("/storage/" + vol);
                     File f = TextUtils.isEmpty(rel) ? base : new File(base, rel);
-                    if (f.exists()) return f;
+                    if (f.exists() && DesktopFileOps.isWithinSharedExternalStorage(f)) return f;
                 }
             }
         }
@@ -5757,7 +6218,7 @@ public final class LauncherCustomDesktopHook {
                     String dataPath = c.getString(0);
                     if (!TextUtils.isEmpty(dataPath)) {
                         File f = new File(dataPath);
-                        if (f.exists()) return f;
+                        if (f.exists() && DesktopFileOps.isWithinSharedExternalStorage(f)) return f;
                     }
                 }
             } catch (Throwable ignored) {}
@@ -5780,17 +6241,14 @@ public final class LauncherCustomDesktopHook {
         if (TextUtils.isEmpty(displayName)) {
             displayName = "Dropped File";
         }
-        String cleanName = displayName.replace('/', '_').trim();
-        while (cleanName.startsWith(".")) {
-            cleanName = cleanName.substring(1).trim();
-        }
+        String cleanName = DesktopFileOps.sanitizeFileName(displayName);
         if (TextUtils.isEmpty(cleanName)) cleanName = "Dropped File";
 
-        File dest = uniqueChildFile(destDir, cleanName);
+        File dest = DesktopFileOps.uniqueChildFile(destDir, cleanName);
         try (InputStream in = ctx.getContentResolver().openInputStream(uri)) {
             if (in == null) return null;
             try (OutputStream out = new FileOutputStream(dest)) {
-                byte[] buf = new byte[16384];
+                byte[] buf = new byte[32768];
                 int n;
                 while ((n = in.read(buf)) >= 0) {
                     out.write(buf, 0, n);
@@ -5824,33 +6282,33 @@ public final class LauncherCustomDesktopHook {
         }
     }
 
-    private static void notifyMediaScannerPaths(Context context, List<String> paths) {
-        if (context == null || paths == null || paths.isEmpty()) return;
-        try {
-            MediaScannerConnection.scanFile(
-                    context.getApplicationContext(),
-                    paths.toArray(new String[0]),
-                    null,
-                    null);
-        } catch (Throwable ignored) {}
-    }
-
-    /** Builds a cross-app ClipData payload with MediaStore URIs for dragged Desktop files/folders. */
+    /** Builds a cross-app ClipData payload with MediaStore URIs for dragged Desktop files. */
     private static ClipData buildExternalDragClipData(Context ctx, List<DesktopShortcutItem> items) {
         if (ctx == null || items == null || items.isEmpty()) return null;
         List<Uri> uris = new ArrayList<>();
         List<File> files = new ArrayList<>();
         LinkedHashSet<String> mimeSet = new LinkedHashSet<>();
+        List<String> unindexedPaths = new ArrayList<>();
 
         for (DesktopShortcutItem di : items) {
             if (di == null || di.isDirectory || di.backingFile == null || !di.backingFile.isFile()) {
                 continue;
             }
-            Uri mediaUri = resolveMediaStoreUriForFile(ctx, di.backingFile);
+            Uri mediaUri = DesktopFileOps.queryMediaStoreFileUri(ctx, di.backingFile);
+            if (mediaUri == null) {
+                if (items.size() == 1) {
+                    mediaUri = DesktopFileOps.resolveContentUriForFile(ctx, di.backingFile, 90L);
+                } else {
+                    unindexedPaths.add(di.backingFile.getAbsolutePath());
+                }
+            }
             if (mediaUri == null) continue;
             uris.add(mediaUri);
             files.add(di.backingFile);
-            mimeSet.add(guessMimeTypeForDragFile(di.backingFile));
+            mimeSet.add(DesktopFileOps.guessMimeTypeForDragFile(di.backingFile));
+        }
+        if (!unindexedPaths.isEmpty()) {
+            DesktopFileOps.notifyMediaScannerPaths(ctx, unindexedPaths);
         }
         if (uris.isEmpty()) return null;
 
@@ -5858,14 +6316,12 @@ public final class LauncherCustomDesktopHook {
             mimeSet.add("application/octet-stream");
         }
         ClipDescription desc = new ClipDescription("selectedUri", mimeSet.toArray(new String[0]));
-        if (Build.VERSION.SDK_INT >= 24) {
-            try {
-                PersistableBundle extras = new PersistableBundle();
-                extras.putString("path", files.get(0).getAbsolutePath());
-                extras.putBoolean("dexplus_desktop_drag", true);
-                desc.setExtras(extras);
-            } catch (Throwable ignored) {}
-        }
+        try {
+            PersistableBundle extras = new PersistableBundle();
+            extras.putString("path", files.get(0).getAbsolutePath());
+            extras.putBoolean("dexplus_desktop_drag", true);
+            desc.setExtras(extras);
+        } catch (Throwable ignored) {}
         ClipData clip = new ClipData(desc, new ClipData.Item(uris.get(0)));
         for (int i = 1; i < uris.size(); i++) {
             clip.addItem(new ClipData.Item(uris.get(i)));
@@ -5873,89 +6329,32 @@ public final class LauncherCustomDesktopHook {
         return clip;
     }
 
-    private static Uri resolveMediaStoreUriForFile(Context ctx, File file) {
-        if (ctx == null || file == null || !file.exists()) return null;
-        Uri existing = queryMediaStoreFileUri(ctx, file);
-        if (existing != null) return existing;
-
-        final Uri[] scannedHolder = new Uri[1];
-        final CountDownLatch latch = new CountDownLatch(1);
-        try {
-            MediaScannerConnection.scanFile(
-                    ctx.getApplicationContext(),
-                    new String[]{file.getAbsolutePath()},
-                    null,
-                    new MediaScannerConnection.OnScanCompletedListener() {
-                        @Override
-                        public void onScanCompleted(String path, Uri uri) {
-                            scannedHolder[0] = uri;
-                            latch.countDown();
-                        }
-                    });
-            latch.await(300L, TimeUnit.MILLISECONDS);
-        } catch (Throwable ignored) {}
-
-        Uri scanned = scannedHolder[0];
-        if (scanned != null && "media".equals(scanned.getAuthority())) {
-            try {
-                long id = ContentUris.parseId(scanned);
-                if (id >= 0L) {
-                    return ContentUris.withAppendedId(MediaStore.Files.getContentUri("external"), id);
-                }
-            } catch (Throwable ignored) {}
-            return scanned;
-        }
-        return queryMediaStoreFileUri(ctx, file);
-    }
-
-    private static Uri queryMediaStoreFileUri(Context ctx, File file) {
-        if (ctx == null || file == null) return null;
-        Uri table = MediaStore.Files.getContentUri("external");
-        try (Cursor c = ctx.getContentResolver().query(
-                table,
-                new String[]{MediaStore.MediaColumns._ID},
-                MediaStore.MediaColumns.DATA + "=?",
-                new String[]{file.getAbsolutePath()},
-                null)) {
-            if (c != null && c.moveToFirst()) {
-                long id = c.getLong(0);
-                if (id >= 0L) {
-                    return ContentUris.withAppendedId(table, id);
-                }
-            }
-        } catch (Throwable ignored) {}
-        return null;
-    }
-
-    private static String guessMimeTypeForDragFile(File file) {
-        if (file == null || file.isDirectory()) return "application/octet-stream";
-        String name = file.getName();
-        int dot = name.lastIndexOf('.');
-        if (dot > 0 && dot + 1 < name.length()) {
-            String ext = name.substring(dot + 1).toLowerCase(Locale.ROOT);
-            String mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
-            if (!TextUtils.isEmpty(mime) && !"text/vnd.android.intent".equalsIgnoreCase(mime)) {
-                return mime;
-            }
-        }
-        return "application/octet-stream";
-    }
-
-    private static boolean isMyFilesTaskActive(Context ctx) {
+    /** Returns true only when Samsung My Files is the top/foreground task (avoids false positives). */
+    private static boolean isMyFilesTopTask(Context ctx) {
         if (ctx == null) return false;
         try {
             ActivityManager am = (ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
             if (am == null) return false;
             @SuppressWarnings("deprecation")
-            List<ActivityManager.RunningTaskInfo> tasks = am.getRunningTasks(20);
-            if (tasks != null) {
-                for (ActivityManager.RunningTaskInfo ti : tasks) {
-                    if (ti == null) continue;
-                    String topPkg = ti.topActivity != null ? ti.topActivity.getPackageName() : null;
-                    String basePkg = ti.baseActivity != null ? ti.baseActivity.getPackageName() : null;
+            List<ActivityManager.RunningTaskInfo> tasks = am.getRunningTasks(2);
+            if (tasks != null && !tasks.isEmpty()) {
+                ActivityManager.RunningTaskInfo top = tasks.get(0);
+                if (top != null) {
+                    String topPkg = top.topActivity != null ? top.topActivity.getPackageName() : null;
+                    String basePkg = top.baseActivity != null ? top.baseActivity.getPackageName() : null;
                     if ("com.sec.android.app.myfiles".equals(topPkg)
                             || "com.sec.android.app.myfiles".equals(basePkg)) {
                         return true;
+                    }
+                    // In desktop freeform mode the launcher may still be at index 0 for a few ms while My Files is at index 1
+                    if ("com.sec.android.app.launcher".equals(topPkg) && tasks.size() > 1) {
+                        ActivityManager.RunningTaskInfo second = tasks.get(1);
+                        if (second != null) {
+                            String sTop = second.topActivity != null ? second.topActivity.getPackageName() : null;
+                            String sBase = second.baseActivity != null ? second.baseActivity.getPackageName() : null;
+                            return "com.sec.android.app.myfiles".equals(sTop)
+                                    || "com.sec.android.app.myfiles".equals(sBase);
+                        }
                     }
                 }
             }
@@ -5986,6 +6385,7 @@ public final class LauncherCustomDesktopHook {
             String desktopPath,
             boolean[] inProgressOut) {
         if (ctx == null || srcFile == null || TextUtils.isEmpty(desktopPath)) return false;
+        if (isDir && expectedDirCount <= 0) return false;
         String srcName = srcFile.getName();
         String srcPath = srcFile.getAbsolutePath();
         String srcPrefix = srcPath.endsWith("/") ? srcPath : (srcPath + "/");
@@ -6025,8 +6425,7 @@ public final class LauncherCustomDesktopHook {
                         String curPath = cur.getAbsolutePath();
                         if (isExcludedExternalCopyPath(curPath, srcPath, srcPrefix, desktopPath)) break;
                         if (cur.isDirectory() && matchesCopiedEntryName(srcName, cur.getName(), true)) {
-                            if (expectedDirCount <= 0
-                                    || countRegularFiles(cur, expectedDirCount + 1) >= expectedDirCount) {
+                            if (DesktopFileOps.countRegularFiles(cur, expectedDirCount + 1) >= expectedDirCount) {
                                 return true;
                             }
                             if (inProgressOut != null && inProgressOut.length > 0) {
@@ -6064,27 +6463,6 @@ public final class LauncherCustomDesktopHook {
             if (!Character.isDigit(middle.charAt(i))) return false;
         }
         return true;
-    }
-
-    private static int countRegularFiles(File dir, int limit) {
-        if (dir == null || !dir.isDirectory()) return 0;
-        int count = 0;
-        ArrayList<File> stack = new ArrayList<>();
-        stack.add(dir);
-        while (!stack.isEmpty() && count < limit) {
-            File cur = stack.remove(stack.size() - 1);
-            File[] children = cur.listFiles();
-            if (children == null) continue;
-            for (File ch : children) {
-                if (ch.isDirectory()) {
-                    stack.add(ch);
-                } else {
-                    count++;
-                    if (count >= limit) break;
-                }
-            }
-        }
-        return count;
     }
 
     private static boolean isHoneyDragInfo(Object obj) {
@@ -6208,26 +6586,14 @@ public final class LauncherCustomDesktopHook {
 
     private static void saveFileShortcutPositions(File dir, Map<String, int[]> positions) {
         File layoutFile = new File(dir, DOTFILE_LAYOUT);
-        try (BufferedWriter bw = new BufferedWriter(
-                new OutputStreamWriter(new FileOutputStream(layoutFile), StandardCharsets.UTF_8))) {
-            bw.write(serializePositionsText(positions));
-        } catch (Throwable ignored) {}
+        DesktopFileOps.atomicWriteUtf8(layoutFile, serializePositionsText(positions));
     }
 
     private static Map<String, int[]> loadShortcutPositions(Context context) {
         if (isFileBasedDesktop(context)) {
             File layoutFile = new File(getDesktopDirectory(context), DOTFILE_LAYOUT);
             if (!layoutFile.exists()) return new HashMap<>();
-            StringBuilder sb = new StringBuilder();
-            try (BufferedReader br = new BufferedReader(
-                    new InputStreamReader(new FileInputStream(layoutFile), StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = br.readLine()) != null) {
-                    if (sb.length() > 0) sb.append('\n');
-                    sb.append(line);
-                }
-            } catch (Throwable ignored) {}
-            return parsePositionsText(sb.toString());
+            return parsePositionsText(DesktopFileOps.readUtf8File(layoutFile));
         }
         return loadPrefsShortcutPositions(context);
     }
@@ -6286,6 +6652,11 @@ public final class LauncherCustomDesktopHook {
         getDesktopPrefs(context).edit().putString(KEY_SHORTCUT_POSITIONS, serializePositionsText(positions)).commit();
     }
 
+    /**
+     * Resolves display placements non-destructively: icons saved in wider columns (>= cols)
+     * are temporarily reflowed into free visible slots in-memory without overwriting their
+     * saved wide-screen coordinates in .dexplus_layout.
+     */
     private static Map<String, int[]> resolveGridPlacements(
             Context context,
             List<DesktopShortcutItem> items,
@@ -6293,33 +6664,44 @@ public final class LauncherCustomDesktopHook {
             int minRows) {
         Map<String, int[]> saved = loadShortcutPositions(context);
         Map<String, int[]> resolved = new HashMap<>();
+        Map<String, int[]> persisted = new HashMap<>();
         Set<String> occupied = new HashSet<>();
-        boolean dirty = false;
+        boolean persistedChanged = false;
 
-        // First keep any valid saved non-colliding positions
+        // Pass 1: place valid in-bounds non-colliding saved positions
         for (DesktopShortcutItem item : items) {
             int[] pos = saved.get(item.storageKey);
-            if (pos != null && pos[0] >= 0 && pos[0] < cols && pos[1] >= 0) {
-                String slotId = pos[0] + "," + pos[1];
-                if (occupied.add(slotId)) {
-                    resolved.put(item.storageKey, new int[]{pos[0], pos[1]});
+            if (pos != null && pos[0] >= 0 && pos[1] >= 0) {
+                if (pos[0] < cols) {
+                    String slotId = pos[0] + "," + pos[1];
+                    if (occupied.add(slotId)) {
+                        int[] copy = new int[]{pos[0], pos[1]};
+                        resolved.put(item.storageKey, copy);
+                        persisted.put(item.storageKey, copy);
+                    } else {
+                        persistedChanged = true;
+                    }
                 } else {
-                    dirty = true;
+                    // Out-of-bounds on current narrower viewport: preserve original wide coordinates in persisted!
+                    persisted.put(item.storageKey, new int[]{pos[0], pos[1]});
                 }
             }
         }
 
-        // Assign first free column-major slots for new or colliding items
+        // Pass 2: assign free slots for new, colliding, or temporarily reflowed items
         for (DesktopShortcutItem item : items) {
             if (resolved.containsKey(item.storageKey)) continue;
-            dirty = true;
             int[] free = findFirstFreeSlot(occupied, cols, minRows);
             occupied.add(free[0] + "," + free[1]);
             resolved.put(item.storageKey, free);
+            if (!persisted.containsKey(item.storageKey)) {
+                persisted.put(item.storageKey, free);
+                persistedChanged = true;
+            }
         }
 
-        if (dirty || saved.size() != resolved.size()) {
-            saveShortcutPositions(context, resolved, false);
+        if (!items.isEmpty() && (persistedChanged || saved.size() != persisted.size())) {
+            saveShortcutPositions(context, persisted, false);
         }
         return resolved;
     }
@@ -6348,7 +6730,7 @@ public final class LauncherCustomDesktopHook {
         int rows = gm.rows;
         int clampedCol = Math.min(cols - 1, targetCol);
 
-        List<DesktopShortcutItem> items = loadDesktopShortcuts(context, cols * rows);
+        List<DesktopShortcutItem> items = loadDesktopShortcuts(context);
         Map<String, int[]> placements = resolveGridPlacements(context, items, cols, rows);
 
         int[] draggedOldPos = placements.get(draggedKey);
@@ -6387,7 +6769,7 @@ public final class LauncherCustomDesktopHook {
         int cols = gm.cols;
         int rows = gm.rows;
 
-        List<DesktopShortcutItem> items = loadDesktopShortcuts(context, cols * rows);
+        List<DesktopShortcutItem> items = loadDesktopShortcuts(context);
         Map<String, int[]> placements = resolveGridPlacements(context, items, cols, rows);
 
         int minCol = Integer.MAX_VALUE, maxCol = Integer.MIN_VALUE, minRow = Integer.MAX_VALUE;
@@ -6501,17 +6883,32 @@ public final class LauncherCustomDesktopHook {
     }
 
     private static Bitmap drawableToBitmap(Drawable drawable, int maxSizePx) {
-        if (drawable == null) return null;
+        if (drawable == null || maxSizePx <= 0) return null;
         if (drawable instanceof BitmapDrawable) {
             Bitmap b = ((BitmapDrawable) drawable).getBitmap();
-            if (b != null) return b;
+            if (b != null && !b.isRecycled()) {
+                if (b.getWidth() <= maxSizePx && b.getHeight() <= maxSizePx) {
+                    return b;
+                }
+                float scale = Math.min(maxSizePx / (float) b.getWidth(), maxSizePx / (float) b.getHeight());
+                int sw = Math.max(1, Math.round(b.getWidth() * scale));
+                int sh = Math.max(1, Math.round(b.getHeight() * scale));
+                return Bitmap.createScaledBitmap(b, sw, sh, true);
+            }
         }
-        int w = drawable.getIntrinsicWidth() > 0 ? Math.min(maxSizePx, drawable.getIntrinsicWidth()) : maxSizePx;
-        int h = drawable.getIntrinsicHeight() > 0 ? Math.min(maxSizePx, drawable.getIntrinsicHeight()) : maxSizePx;
+        int iw = drawable.getIntrinsicWidth();
+        int ih = drawable.getIntrinsicHeight();
+        int w = iw > 0 ? Math.min(maxSizePx, iw) : maxSizePx;
+        int h = ih > 0 ? Math.min(maxSizePx, ih) : maxSizePx;
         Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
         Canvas canvas = new Canvas(bmp);
-        drawable.setBounds(0, 0, w, h);
-        drawable.draw(canvas);
+        Rect savedBounds = new Rect(drawable.getBounds());
+        try {
+            drawable.setBounds(0, 0, w, h);
+            drawable.draw(canvas);
+        } finally {
+            drawable.setBounds(savedBounds);
+        }
         return bmp;
     }
 
@@ -6575,7 +6972,7 @@ public final class LauncherCustomDesktopHook {
         if (outAdded != null && outAdded.length > 0) outAdded[0] = false;
         if (isFileBasedDesktop(context)) {
             if (TextUtils.isEmpty(componentKey)) return null;
-            List<DesktopShortcutItem> current = loadDesktopShortcuts(context, 200);
+            List<DesktopShortcutItem> current = loadDesktopShortcuts(context);
             for (DesktopShortcutItem existing : current) {
                 if (existing.component != null && componentKey.equals(existing.component.flattenToString())) {
                     return existing.storageKey;
@@ -6631,7 +7028,7 @@ public final class LauncherCustomDesktopHook {
         }
         List<String> keys = readSavedKeyOrder(context);
         if (keys.isEmpty()) {
-            loadDesktopShortcuts(context, 16);
+            loadDesktopShortcuts(context);
             keys = readSavedKeyOrder(context);
         }
         if (keys.contains(storageKey)) {
@@ -6645,8 +7042,12 @@ public final class LauncherCustomDesktopHook {
     private static void removeShortcutFromDesktop(Context context, String storageKey) {
         if (isFileBasedDesktop(context) && storageKey != null && storageKey.startsWith(FILE_ENTRY_PREFIX)) {
             String fileName = storageKey.substring(FILE_ENTRY_PREFIX.length());
-            File target = new File(getDesktopDirectory(context), fileName);
-            deleteRecursive(target);
+            File desktopDir = getDesktopDirectory(context);
+            File target = new File(desktopDir, fileName);
+            if (DesktopFileOps.isStrictChildOf(target, desktopDir)) {
+                DesktopFileOps.deleteRecursive(target);
+                DesktopFileOps.notifyMediaScannerPaths(context, Collections.singletonList(target.getAbsolutePath()));
+            }
         }
         List<String> keys = readSavedKeyOrder(context);
         keys.remove(storageKey);
@@ -6665,7 +7066,7 @@ public final class LauncherCustomDesktopHook {
 
     private static void moveMultipleShortcuts(Context context, List<String> draggedKeys, String targetKey) {
         if (draggedKeys == null || draggedKeys.isEmpty()) return;
-        List<DesktopShortcutItem> current = loadDesktopShortcuts(context, 200);
+        List<DesktopShortcutItem> current = loadDesktopShortcuts(context);
         List<String> order = new ArrayList<>();
         for (DesktopShortcutItem item : current) {
             order.add(item.storageKey);
@@ -6696,12 +7097,28 @@ public final class LauncherCustomDesktopHook {
         saveShortcutList(context, new LinkedHashSet<>(order));
     }
 
-    private static void sortShortcutsAlphabetically(Context context) {
-        List<DesktopShortcutItem> current = loadDesktopShortcuts(context, 200);
+    private static void sortShortcutsBy(Context context, final int mode) {
+        List<DesktopShortcutItem> current = loadDesktopShortcuts(context);
         Collections.sort(current, new Comparator<DesktopShortcutItem>() {
             @Override
             public int compare(DesktopShortcutItem a, DesktopShortcutItem b) {
                 if (a.isDirectory != b.isDirectory) return a.isDirectory ? -1 : 1;
+                if (mode == SORT_DATE) {
+                    long ma = a.backingFile != null ? a.backingFile.lastModified() : 0L;
+                    long mb = b.backingFile != null ? b.backingFile.lastModified() : 0L;
+                    int cmp = Long.compare(mb, ma);
+                    if (cmp != 0) return cmp;
+                } else if (mode == SORT_SIZE) {
+                    long sa = (a.backingFile != null && !a.isDirectory) ? a.backingFile.length() : 0L;
+                    long sb = (b.backingFile != null && !b.isDirectory) ? b.backingFile.length() : 0L;
+                    int cmp = Long.compare(sb, sa);
+                    if (cmp != 0) return cmp;
+                } else if (mode == SORT_TYPE) {
+                    String ea = a.backingFile != null ? DesktopFileOps.getFileExtension(a.backingFile.getName()) : "";
+                    String eb = b.backingFile != null ? DesktopFileOps.getFileExtension(b.backingFile.getName()) : "";
+                    int cmp = ea.compareToIgnoreCase(eb);
+                    if (cmp != 0) return cmp;
+                }
                 return a.label.compareToIgnoreCase(b.label);
             }
         });
@@ -6711,10 +7128,19 @@ public final class LauncherCustomDesktopHook {
         }
         saveShortcutList(context, set);
         if (isFreePlacementDesktop(context)) {
-            int rows = computeDesktopGridMetrics(context, 0, 0).rows;
+            DesktopGridMetrics gm = computeDesktopGridMetrics(context, 0, 0);
+            int cols = Math.max(1, gm.cols);
+            int rows = Math.max(1, gm.rows);
+            int effectiveRows = Math.max(rows, (current.size() + cols - 1) / cols);
             Map<String, int[]> sortedPos = new HashMap<>();
             for (int i = 0; i < current.size(); i++) {
-                sortedPos.put(current.get(i).storageKey, new int[]{i / rows, i % rows});
+                int c = i / effectiveRows;
+                int r = i % effectiveRows;
+                if (c >= cols) {
+                    c = i % cols;
+                    r = effectiveRows + (i / cols);
+                }
+                sortedPos.put(current.get(i).storageKey, new int[]{c, r});
             }
             saveShortcutPositions(context, sortedPos);
         }
@@ -6733,7 +7159,7 @@ public final class LauncherCustomDesktopHook {
     private static void saveShortcutList(Context context, Set<String> keys) {
         if (isFileBasedDesktop(context)) {
             File dir = getDesktopDirectory(context);
-            writeLinesFile(new File(dir, DOTFILE_ORDER), keys);
+            DesktopFileOps.writeLinesFile(new File(dir, DOTFILE_ORDER), keys);
             notifyPeerDesktopsForSharedFolder(context, dir);
             return;
         }
@@ -6815,10 +7241,6 @@ public final class LauncherCustomDesktopHook {
         }
     }
 
-    private static ActivityOptions makeLaunchOptions(boolean freeform) {
-        return makeLaunchOptions(null, freeform);
-    }
-
     private static ActivityOptions makeLaunchOptions(Context ctx, boolean freeform) {
         ActivityOptions opts = ActivityOptions.makeBasic();
         if (freeform) {
@@ -6828,9 +7250,9 @@ public final class LauncherCustomDesktopHook {
         }
         if (ctx != null) {
             int displayId = LauncherDexTaskbarHook.getContextDisplayId(ctx);
-            if (displayId > 0) {
+            if (displayId > Display.DEFAULT_DISPLAY) {
                 try {
-                    XposedHelpers.callMethod(opts, "setLaunchDisplayId", displayId);
+                    opts.setLaunchDisplayId(displayId);
                 } catch (Throwable ignored) {}
             }
         }
@@ -6910,7 +7332,7 @@ public final class LauncherCustomDesktopHook {
                         if (picked.isDirectory()) {
                             openFolderEntry(context, picked, freeform);
                         } else {
-                            String mime = guessMimeType(getFileExtension(picked.getName()));
+                            String mime = DesktopFileOps.guessMimeType(DesktopFileOps.getFileExtension(picked.getName()));
                             openFileEntry(context, picked, mime, freeform);
                         }
                     }
@@ -6918,6 +7340,39 @@ public final class LauncherCustomDesktopHook {
             });
         }
         b.show();
+    }
+
+    private static void openFileEntryWithChooser(
+            final Context context,
+            final File file,
+            final String mimeType,
+            final boolean freeform) {
+        if (context == null || file == null || !file.exists()) return;
+        sFileOpExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                final Uri contentUri = DesktopFileOps.resolveContentUriForFile(context, file, 600L);
+                sMainHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (contentUri == null) {
+                            Toast.makeText(context, "Unable to open " + file.getName(), Toast.LENGTH_SHORT).show();
+                            return;
+                        }
+                        try {
+                            Intent view = new Intent(Intent.ACTION_VIEW);
+                            view.setDataAndType(contentUri, mimeType);
+                            view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                            Intent chooser = Intent.createChooser(view, "Open " + file.getName() + " with");
+                            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            context.startActivity(chooser, makeLaunchOptions(context, freeform).toBundle());
+                        } catch (Throwable t) {
+                            Toast.makeText(context, "No app available to open " + file.getName(), Toast.LENGTH_SHORT).show();
+                        }
+                    }
+                });
+            }
+        });
     }
 
     private static void openFileEntry(
@@ -6946,11 +7401,11 @@ public final class LauncherCustomDesktopHook {
             return;
         }
 
-        sThumbExecutor.execute(new Runnable() {
+        sFileOpExecutor.execute(new Runnable() {
             @Override
             public void run() {
-                final Uri contentUri = resolveContentUriForFile(context, file);
-                new Handler(Looper.getMainLooper()).post(new Runnable() {
+                final Uri contentUri = DesktopFileOps.resolveContentUriForFile(context, file, 600L);
+                sMainHandler.post(new Runnable() {
                     @Override
                     public void run() {
                         try {
@@ -6964,7 +7419,7 @@ public final class LauncherCustomDesktopHook {
                         } catch (Throwable t) {
                             XposedBridge.log(ModConfig.TAG + ": openFileEntry intent failed: " + t);
                         }
-                        if (isTextLikeFile(file, mimeType)) {
+                        if (DesktopFileOps.isTextLikeFile(file, mimeType)) {
                             showQuickTextViewerDialog(context, file);
                         } else {
                             Toast.makeText(context, "No app available to open " + file.getName(), Toast.LENGTH_SHORT).show();
@@ -6976,15 +7431,18 @@ public final class LauncherCustomDesktopHook {
     }
 
     private static void launchApkInstaller(final Context context, final File apkFile, final boolean freeform) {
-        sThumbExecutor.execute(new Runnable() {
+        final int launchDisplayId = LauncherDexTaskbarHook.getContextDisplayId(context);
+        sFileOpExecutor.execute(new Runnable() {
             @Override
             public void run() {
-                final String stagedName = sanitizeFileName(apkFile.getName());
+                final String stagedName = System.currentTimeMillis() + "_"
+                        + DesktopFileOps.sanitizeFileName(apkFile.getName());
+                String token = null;
                 boolean stagedOk = false;
                 try {
                     Uri stageUri = Uri.parse("content://com.udunus.dexplus.provider/apk/" + Uri.encode(stagedName));
                     try (FileInputStream fis = new FileInputStream(apkFile);
-                         java.io.OutputStream os = context.getContentResolver().openOutputStream(stageUri, "w")) {
+                         OutputStream os = context.getContentResolver().openOutputStream(stageUri, "w")) {
                         if (os != null) {
                             byte[] buf = new byte[65536];
                             int n;
@@ -6995,12 +7453,20 @@ public final class LauncherCustomDesktopHook {
                             stagedOk = true;
                         }
                     }
+                    if (stagedOk) {
+                        Bundle res = context.getContentResolver().call(
+                                ModConfig.PREFS_URI, "issue_apk_install_token", stagedName, null);
+                        if (res != null) {
+                            token = res.getString("token");
+                        }
+                    }
                 } catch (Throwable t) {
                     XposedBridge.log(ModConfig.TAG + ": launchApkInstaller stage error: " + t);
                 }
 
-                final boolean ok = stagedOk;
-                new Handler(Looper.getMainLooper()).post(new Runnable() {
+                final boolean ok = stagedOk && !TextUtils.isEmpty(token);
+                final String finalToken = token;
+                sMainHandler.post(new Runnable() {
                     @Override
                     public void run() {
                         if (ok) {
@@ -7008,7 +7474,9 @@ public final class LauncherCustomDesktopHook {
                                 Intent bridge = new Intent();
                                 bridge.setComponent(new ComponentName(
                                         ModConfig.MODULE_PACKAGE, "com.udunus.dexplus.ui.ApkInstallActivity"));
-                                bridge.putExtra("staged_name", stagedName);
+                                bridge.putExtra(ApkInstallActivity.EXTRA_STAGED_NAME, stagedName);
+                                bridge.putExtra(ApkInstallActivity.EXTRA_INSTALL_TOKEN, finalToken);
+                                bridge.putExtra(ApkInstallActivity.EXTRA_LAUNCH_DISPLAY_ID, launchDisplayId);
                                 bridge.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                                 context.startActivity(bridge, makeLaunchOptions(context, freeform).toBundle());
                                 return;
@@ -7023,103 +7491,87 @@ public final class LauncherCustomDesktopHook {
         });
     }
 
-    private static Uri resolveContentUriForFile(Context context, File file) {
-        String absPath = file.getAbsolutePath();
-        Uri found = queryMediaStoreUri(context, absPath);
-        if (found != null) return found;
-
-        final Uri[] scanned = new Uri[1];
-        final CountDownLatch latch = new CountDownLatch(1);
-        try {
-            MediaScannerConnection.scanFile(
-                    context.getApplicationContext(),
-                    new String[]{absPath},
-                    null,
-                    new MediaScannerConnection.OnScanCompletedListener() {
-                        @Override
-                        public void onScanCompleted(String path, Uri uri) {
-                            scanned[0] = uri;
-                            latch.countDown();
-                        }
-                    });
-            latch.await(600L, TimeUnit.MILLISECONDS);
-        } catch (Throwable ignored) {}
-
-        if (scanned[0] != null) return scanned[0];
-        return queryMediaStoreUri(context, absPath);
-    }
-
-    private static Uri queryMediaStoreUri(Context context, String absPath) {
-        Cursor cursor = null;
-        try {
-            Uri external = MediaStore.Files.getContentUri("external");
-            cursor = context.getContentResolver().query(
-                    external,
-                    new String[]{MediaStore.MediaColumns._ID},
-                    MediaStore.MediaColumns.DATA + "=?",
-                    new String[]{absPath},
-                    null);
-            if (cursor != null && cursor.moveToFirst()) {
-                long id = cursor.getLong(0);
-                return ContentUris.withAppendedId(external, id);
-            }
-        } catch (Throwable ignored) {
-        } finally {
-            if (cursor != null) {
-                try {
-                    cursor.close();
-                } catch (Throwable ignored) {}
-            }
-        }
-        return null;
-    }
-
     private static void showQuickTextViewerDialog(final Context context, final File file) {
         if (context == null || file == null) return;
-        StringBuilder content = new StringBuilder();
-        try (BufferedReader br = new BufferedReader(
-                new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8))) {
-            char[] buf = new char[4096];
-            int total = 0;
-            int read;
-            while ((read = br.read(buf)) > 0 && total < 65536) {
-                content.append(buf, 0, read);
-                total += read;
-            }
-        } catch (Throwable t) {
-            Toast.makeText(context, "Unable to read " + file.getName(), Toast.LENGTH_SHORT).show();
-            return;
-        }
-
-        final EditText editor = new EditText(context);
-        editor.setText(content.toString());
-        editor.setGravity(Gravity.TOP | Gravity.START);
-        editor.setMinLines(8);
-        editor.setMaxLines(18);
-        editor.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-
-        LinearLayout wrap = new LinearLayout(context);
-        wrap.setOrientation(LinearLayout.VERTICAL);
-        wrap.setPadding(dpToPx(context, 16), dpToPx(context, 10), dpToPx(context, 16), dpToPx(context, 6));
-        wrap.addView(editor);
-
-        new AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle(file.getName())
-                .setView(wrap)
-                .setPositiveButton("Save", new DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(DialogInterface dialog, int which) {
-                        try (BufferedWriter bw = new BufferedWriter(
-                                new OutputStreamWriter(new FileOutputStream(file), StandardCharsets.UTF_8))) {
-                            bw.write(editor.getText().toString());
-                            Toast.makeText(context, "Saved " + file.getName(), Toast.LENGTH_SHORT).show();
-                        } catch (Throwable t) {
-                            Toast.makeText(context, "Save failed", Toast.LENGTH_SHORT).show();
+        sFileOpExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                final int maxChars = 65536;
+                StringBuilder content = new StringBuilder();
+                boolean truncated = false;
+                try (BufferedReader br = new BufferedReader(
+                        new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8))) {
+                    char[] buf = new char[4096];
+                    int total = 0;
+                    int read;
+                    while ((read = br.read(buf)) > 0) {
+                        if (total + read > maxChars) {
+                            content.append(buf, 0, Math.max(0, maxChars - total));
+                            truncated = true;
+                            break;
                         }
+                        content.append(buf, 0, read);
+                        total += read;
                     }
-                })
-                .setNegativeButton("Close", null)
-                .show();
+                } catch (Throwable t) {
+                    showToastOnMain(context, "Unable to read " + file.getName());
+                    return;
+                }
+                final String text = content.toString();
+                final boolean isTruncated = truncated;
+                sMainHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        LinearLayout wrap = new LinearLayout(context);
+                        wrap.setOrientation(LinearLayout.VERTICAL);
+                        wrap.setPadding(dpToPx(context, 16), dpToPx(context, 10), dpToPx(context, 16), dpToPx(context, 6));
+
+                        if (isTruncated) {
+                            TextView notice = new TextView(context);
+                            notice.setText("Preview truncated at 64 KB — read-only. Use \"Open with\u2026\" to edit the full file.");
+                            notice.setTextColor(Color.rgb(251, 191, 36));
+                            notice.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+                            notice.setPadding(0, 0, 0, dpToPx(context, 8));
+                            wrap.addView(notice);
+                        }
+
+                        final EditText editor = new EditText(context);
+                        editor.setText(text);
+                        editor.setGravity(Gravity.TOP | Gravity.START);
+                        editor.setMinLines(8);
+                        editor.setMaxLines(18);
+                        editor.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+                        if (isTruncated) {
+                            editor.setKeyListener(null);
+                            editor.setTextIsSelectable(true);
+                        }
+                        wrap.addView(editor);
+
+                        AlertDialog.Builder b = new AlertDialog.Builder(
+                                context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                                .setTitle(file.getName())
+                                .setView(wrap)
+                                .setNegativeButton("Close", null);
+                        if (!isTruncated) {
+                            b.setPositiveButton("Save", new DialogInterface.OnClickListener() {
+                                @Override
+                                public void onClick(DialogInterface dialog, int which) {
+                                    final String toSave = editor.getText().toString();
+                                    sFileOpExecutor.execute(new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            boolean ok = DesktopFileOps.atomicWriteUtf8(file, toSave);
+                                            showToastOnMain(context, ok ? ("Saved " + file.getName()) : "Save failed");
+                                        }
+                                    });
+                                }
+                            });
+                        }
+                        b.show();
+                    }
+                });
+            }
+        });
     }
 
     private static void openAppInfo(Context context, String pkg) {
@@ -7128,15 +7580,12 @@ public final class LauncherCustomDesktopHook {
             Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
             intent.setData(Uri.fromParts("package", pkg, null));
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            ActivityOptions opts = ActivityOptions.makeBasic();
-            try {
-                XposedHelpers.callMethod(opts, "setLaunchWindowingMode", 5);
-            } catch (Throwable ignored) {}
-            context.startActivity(intent, opts.toBundle());
+            context.startActivity(intent, makeLaunchOptions(context, true).toBundle());
         } catch (Throwable ignored) {}
     }
 
     private static void openWallpaperAndStyle(Context context) {
+        Bundle opts = makeLaunchOptions(context, true).toBundle();
         Intent[] candidates = new Intent[]{
                 new Intent("com.samsung.intent.action.WALLPAPER_SETTING")
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
@@ -7150,7 +7599,7 @@ public final class LauncherCustomDesktopHook {
         };
         for (Intent candidate : candidates) {
             try {
-                context.startActivity(candidate);
+                context.startActivity(candidate, opts);
                 return;
             } catch (Throwable ignored) {}
         }
@@ -7162,11 +7611,7 @@ public final class LauncherCustomDesktopHook {
             Intent intent = new Intent();
             intent.setComponent(new ComponentName(ModConfig.MODULE_PACKAGE, "com.udunus.dexplus.ui.SettingsActivity"));
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            ActivityOptions opts = ActivityOptions.makeBasic();
-            try {
-                XposedHelpers.callMethod(opts, "setLaunchWindowingMode", 5);
-            } catch (Throwable ignored) {}
-            context.startActivity(intent, opts.toBundle());
+            context.startActivity(intent, makeLaunchOptions(context, true).toBundle());
         } catch (Throwable t) {
             Toast.makeText(context, "DeX+ Settings not found", Toast.LENGTH_SHORT).show();
         }

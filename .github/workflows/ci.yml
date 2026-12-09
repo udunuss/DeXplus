@@ -1,0 +1,44 @@
+name: CI Build Check
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android SDK packages
+        run: |
+          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -n 1)"
+          (yes || true) | "$SDKMANAGER" --licenses >/dev/null
+          "$SDKMANAGER" --install "platforms;android-34" "build-tools;35.0.0"
+
+      - name: Compile and package unsigned APK
+        run: |
+          export PATH="$ANDROID_HOME/build-tools/35.0.0:$PATH"
+          export ANDROID_JAR="$ANDROID_HOME/platforms/android-34/android.jar"
+          export UNSIGNED=1
+          export FINAL_APK="$GITHUB_WORKSPACE/DexPlus-ci-unsigned.apk"
+          unset FRAMEWORK_RES
+          chmod +x ./build.sh
+          ./build.sh

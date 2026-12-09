@@ -12,6 +12,7 @@ import android.text.TextUtils;
 
 import java.io.File;
 import java.io.FileNotFoundException;
+import java.util.Locale;
 
 /**
  * Serves staged Desktop files (such as .apk installers) with grantUriPermissions support
@@ -22,12 +23,40 @@ public class DesktopFileProvider extends ContentProvider {
     private static final String STAGE_DIR_NAME = "desktop_apk";
 
     public static File getStageDir(Context context) {
-        File dir = new File(context.getCacheDir(), STAGE_DIR_NAME);
+        Context ceCtx = context;
+        try {
+            Object cred = Context.class.getMethod("createCredentialProtectedStorageContext").invoke(context);
+            if (cred instanceof Context) {
+                ceCtx = (Context) cred;
+            }
+        } catch (Throwable ignored) {}
+        File base = ceCtx.getCacheDir();
+        if (base == null) {
+            base = context.getCacheDir();
+        }
+        File dir = new File(base, STAGE_DIR_NAME);
         if (!dir.exists()) {
             //noinspection ResultOfMethodCallIgnored
             dir.mkdirs();
         }
         return dir;
+    }
+
+    public static void pruneOldStagedFiles(Context context, long maxAgeMs) {
+        if (context == null) return;
+        try {
+            File stageDir = getStageDir(context);
+            long now = System.currentTimeMillis();
+            File[] existing = stageDir.listFiles();
+            if (existing != null) {
+                for (File old : existing) {
+                    if (old != null && old.isFile() && (now - old.lastModified()) > maxAgeMs) {
+                        //noinspection ResultOfMethodCallIgnored
+                        old.delete();
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
     }
 
     public static Uri buildUri(String fileName) {
@@ -41,7 +70,7 @@ public class DesktopFileProvider extends ContentProvider {
     public static String sanitizeName(String rawName) {
         if (TextUtils.isEmpty(rawName)) return "package.apk";
         String base = new File(rawName).getName();
-        String cleaned = base.replaceAll("[\\\\/:*?\"<>|\r\n]", "_").trim();
+        String cleaned = base.replaceAll("[\\\\/:*?\"<>|\\x00-\\x1f]", "_").trim();
         while (cleaned.startsWith(".")) {
             cleaned = cleaned.substring(1).trim();
         }
@@ -54,7 +83,17 @@ public class DesktopFileProvider extends ContentProvider {
         String segment = uri.getLastPathSegment();
         if (TextUtils.isEmpty(segment)) return null;
         String safeName = sanitizeName(segment);
-        return new File(getStageDir(ctx), safeName);
+        try {
+            File stageDir = getStageDir(ctx).getCanonicalFile();
+            File target = new File(stageDir, safeName).getCanonicalFile();
+            String dirPrefix = stageDir.getPath() + File.separator;
+            if (!target.getPath().startsWith(dirPrefix)) {
+                return null;
+            }
+            return target;
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     @Override
@@ -65,7 +104,7 @@ public class DesktopFileProvider extends ContentProvider {
     @Override
     public String getType(Uri uri) {
         String seg = uri != null ? uri.getLastPathSegment() : null;
-        if (seg != null && seg.toLowerCase(java.util.Locale.ROOT).endsWith(".apk")) {
+        if (seg != null && seg.toLowerCase(Locale.ROOT).endsWith(".apk")) {
             return "application/vnd.android.package-archive";
         }
         return "application/octet-stream";
@@ -79,7 +118,7 @@ public class DesktopFileProvider extends ContentProvider {
             cols = new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE};
         }
         MatrixCursor cursor = new MatrixCursor(cols, 1);
-        if (f != null && f.exists()) {
+        if (f != null && f.exists() && f.isFile()) {
             Object[] row = new Object[cols.length];
             for (int i = 0; i < cols.length; i++) {
                 if (OpenableColumns.DISPLAY_NAME.equals(cols[i])) {

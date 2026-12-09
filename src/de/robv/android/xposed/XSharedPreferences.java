@@ -10,6 +10,7 @@ public final class XSharedPreferences implements SharedPreferences {
     public XSharedPreferences(String packageName) {}
     public XSharedPreferences(String packageName, String prefFileName) {}
     public boolean makeWorldReadable() { return true; }
+    public File getFile() { return null; }
     public void reload() {}
     public boolean hasFileChanged() { return false; }
     @Override public Map<String, ?> getAll() { return null; }

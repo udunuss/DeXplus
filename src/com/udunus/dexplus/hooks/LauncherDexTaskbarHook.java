@@ -2,24 +2,33 @@ package com.udunus.dexplus.hooks;
 
 import android.app.Application;
 import android.app.Notification;
+import android.content.ComponentName;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.Configuration;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.hardware.display.DisplayManager;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Parcelable;
 import android.os.Process;
 import android.os.SystemClock;
 import android.provider.Settings;
+import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
-import android.util.DisplayMetrics;
-import android.util.TypedValue;
+import android.util.SparseArray;
 import android.view.Display;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewParent;
+import android.view.ViewTreeObserver;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import com.udunus.dexplus.util.ModConfig;
@@ -28,16 +37,14 @@ import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
-import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.HashMap;
-import java.util.IdentityHashMap;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
@@ -59,7 +66,8 @@ public final class LauncherDexTaskbarHook {
     private static final String DEX_LISTENER =
             "com.honeyspace.ui.honeypots.dexpanel.notification.external.NotificationListener";
     private static final String INSET_KEY = "externaldex_status_inset";
-    private static final String EFFECTS_KEY = "externaldex_effects";
+    private static final String EFFECTS_KEY = ModConfig.EFFECTS_KEY;
+    private static volatile boolean installed;
     private static final String HONEY_SPACE = "com.honeyspace.common.data.HoneySpaceInfo";
     private static final String COMBINED = "com.honeyspace.ui.common.dex.CombinedDexInfoImpl";
     private static final String INTERNAL_DEX = "IsInternalDex";
@@ -98,12 +106,30 @@ public final class LauncherDexTaskbarHook {
     };
 
     private static final ThreadLocal<int[]> CREATE_VIEW_CALLS = new ThreadLocal<int[]>();
-    private static final ThreadLocal<Boolean> KEEP_REAL_DEX_SPACE = new ThreadLocal<Boolean>();
-    private static final ThreadLocal<Boolean> BYPASS = new ThreadLocal<Boolean>();
-    private static final ThreadLocal<Boolean> IN_RETRY = new ThreadLocal<Boolean>();
-    private static final ThreadLocal<Boolean> DEX_UI = new ThreadLocal<Boolean>();
-    private static final ThreadLocal<Boolean> DEX_UI_BUILTIN = new ThreadLocal<Boolean>();
-    private static final ThreadLocal<Boolean> IN_TILE_UPDATE = new ThreadLocal<Boolean>();
+    private static final ThreadLocal<int[]> KEEP_REAL_DEX_SPACE_DEPTH = new ThreadLocal<int[]>() {
+        @Override
+        protected int[] initialValue() {
+            return new int[1];
+        }
+    };
+    private static final ThreadLocal<int[]> IN_RETRY_DEPTH = new ThreadLocal<int[]>() {
+        @Override
+        protected int[] initialValue() {
+            return new int[1];
+        }
+    };
+    private static final ThreadLocal<int[]> DEX_UI_DEPTH = new ThreadLocal<int[]>() {
+        @Override
+        protected int[] initialValue() {
+            return new int[1];
+        }
+    };
+    private static final ThreadLocal<int[]> DEX_UI_BUILTIN_DEPTH = new ThreadLocal<int[]>() {
+        @Override
+        protected int[] initialValue() {
+            return new int[1];
+        }
+    };
     private static volatile boolean lastStatusClickBuiltIn = true;
     private static volatile long lastStatusClickMs;
     private static volatile Method motionEventGetDisplayIdMethod;
@@ -111,13 +137,10 @@ public final class LauncherDexTaskbarHook {
     private static final XC_MethodHook DEX_SPACE = new XC_MethodHook() {
         @Override
         protected void afterHookedMethod(MethodHookParam param) {
-            if (Boolean.TRUE.equals(BYPASS.get())) {
-                return;
-            }
             if (Boolean.TRUE.equals(param.getResult())) {
                 return;
             }
-            if (Boolean.TRUE.equals(KEEP_REAL_DEX_SPACE.get())) {
+            if (KEEP_REAL_DEX_SPACE_DEPTH.get()[0] > 0) {
                 return;
             }
             int[] createViewCalls = CREATE_VIEW_CALLS.get();
@@ -147,12 +170,13 @@ public final class LauncherDexTaskbarHook {
     private static final XC_MethodHook HIDE_FLAG_HOOK = new XC_MethodHook() {
         @Override
         protected void beforeHookedMethod(MethodHookParam param) {
-            KEEP_REAL_DEX_SPACE.set(Boolean.TRUE);
+            KEEP_REAL_DEX_SPACE_DEPTH.get()[0]++;
         }
 
         @Override
         protected void afterHookedMethod(MethodHookParam param) {
-            KEEP_REAL_DEX_SPACE.remove();
+            int[] d = KEEP_REAL_DEX_SPACE_DEPTH.get();
+            if (d[0] > 0) d[0]--;
             keepTaskbarVisible();
         }
     };
@@ -171,13 +195,15 @@ public final class LauncherDexTaskbarHook {
     private static volatile int externalHeightScalePercent = 100;
     private static volatile float externalScaleFactor = 1f;
     private static volatile float externalHeightScaleFactor = 1f;
-    private static volatile Method contextGetDisplayMethod;
     private static volatile Method contextGetWindowTypeMethod;
     private static volatile Field windowManagerImplContextField;
     private static volatile Method displayGetTypeMethod;
-    private static volatile Method displayManagerGetDisplayMethod;
-    private static final ConcurrentHashMap<Integer, Boolean> DIMEN_NON_DEX_CACHE =
+    private static final ConcurrentHashMap<Integer, Boolean> BUILT_IN_DISPLAY_CACHE =
             new ConcurrentHashMap<Integer, Boolean>();
+    private static volatile boolean displayListenerRegistered;
+    // 2 = DeX panel/heads-up dimen, 1 = taskbar/status dimen, -1 = non-DeX dimen, 0 = unknown
+    private static final ConcurrentHashMap<Integer, Integer> DIMEN_CLASS_CACHE =
+            new ConcurrentHashMap<Integer, Integer>();
     private static volatile boolean modsEnabled = true;
     private static volatile boolean taskbarEnabled = true;
     private static volatile boolean hideStatusBar = true;
@@ -194,50 +220,71 @@ public final class LauncherDexTaskbarHook {
             System.exit(0);
         }
     };
+    private static final Runnable SCALE_RESTART_RUNNABLE = new Runnable() {
+        @Override
+        public void run() {
+            XposedBridge.log(TAG + ": restarting One UI Home so the taskbar scale is applied");
+            Process.killProcess(Process.myPid());
+            System.exit(0);
+        }
+    };
     private static volatile int statusPanelMode = 0;
-    private static volatile Object homeUiComponent;
+    private static final SparseArray<WeakReference<Object>> HOME_UI_COMPONENTS =
+            new SparseArray<WeakReference<Object>>();
+    private static volatile WeakReference<Object> defaultHomeUiComponent;
     private static volatile int cachedTaskBarHeightResId = -1;
-    private static volatile WeakReference<View> finderButtonRef;
-    private static volatile WeakReference<View> externalFinderButtonRef;
-    private static String appliedOptions;
-    private static long startedAt;
-    private static int applied = UNSET;
-    private static boolean listening;
-    private static boolean restartPosted;
-    private static boolean loggedRedirect;
-    private static boolean loggedHeight;
-    private static boolean loggedWindowType;
-    private static boolean loggedDensity;
-    private static boolean loggedSuper;
-    private static boolean loggedStatus;
-    private static boolean loggedBadge;
-    private static boolean loggedQsGuard;
-    private static boolean loggedBattery;
-    private static boolean loggedShade;
-    private static boolean settingsLoaded;
-    private static boolean taskbarVisFailed;
+    private static final Map<View, Integer> BUILTIN_FINDER_VIEWS =
+            Collections.synchronizedMap(new WeakHashMap<View, Integer>());
+    private static final Map<View, Integer> EXTERNAL_FINDER_VIEWS =
+            Collections.synchronizedMap(new WeakHashMap<View, Integer>());
+    private static String appliedInternalSig;
+    private static String appliedExternalSig;
+    private static volatile long startedAt;
+    private static volatile boolean graceRecheckPosted;
+    private static volatile int applied = UNSET;
+    private static volatile boolean listening;
+    private static volatile boolean restartPosted;
+    private static volatile boolean loggedRedirect;
+    private static volatile boolean loggedHeight;
+    private static volatile boolean loggedWindowType;
+    private static volatile boolean loggedDensity;
+    private static volatile boolean loggedSuper;
+    private static volatile boolean loggedStatus;
+    private static volatile boolean loggedBadge;
+    private static volatile boolean loggedQsGuard;
+    private static volatile boolean loggedBattery;
+    private static volatile boolean loggedShade;
+    private static volatile boolean taskbarVisFailed;
     private static volatile int notificationCount;
     private static volatile boolean repoCountActive;
     private static volatile Object dexListener;
     private static final WeakHashMap<View, Integer> BATTERY_SIZE = new WeakHashMap<View, Integer>();
-    private static boolean loggedNotifAccess;
-    private static boolean loggedNotifRefresh;
-    private static boolean loggedListener;
-    private static boolean rebindRequested;
-    private static int notifPublishTries;
+    private static volatile boolean loggedNotifAccess;
+    private static volatile boolean loggedNotifRefresh;
+    private static volatile boolean loggedListener;
+    private static volatile boolean rebindRequested;
+    private static volatile int notifPublishTries;
     private static final WeakHashMap<View, Integer> BATTERY_FIX_TRIES = new WeakHashMap<View, Integer>();
     private static final WeakHashMap<View, WeakReference<TextView>> NOTIFICATION_BADGES =
             new WeakHashMap<View, WeakReference<TextView>>();
-    private static boolean loggedAddFailure;
-    private static boolean loggedClickHook;
-    private static boolean loggedPanels;
-    private static boolean panelServicesStarted;
-    private static final Map<Object, Object> PANEL_PROVIDER_MANAGERS =
-            Collections.synchronizedMap(new IdentityHashMap<Object, Object>());
+    private static volatile boolean loggedAddFailure;
+    private static volatile boolean loggedClickHook;
+    private static volatile boolean loggedPanels;
+    private static final Set<Object> STARTED_PANEL_MANAGERS =
+            Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<Object, Boolean>()));
+    private static final Map<Object, WeakReference<Object>> PANEL_PROVIDER_MANAGERS =
+            Collections.synchronizedMap(new WeakHashMap<Object, WeakReference<Object>>());
+    private static final Set<Object> OPENED_PANELS =
+            Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<Object, Boolean>()));
+    private static volatile WeakReference<Object> lastPanelManagerRef;
     private static final Set<Class<?>> HOOKED_PROVIDER_GET =
             Collections.newSetFromMap(new WeakHashMap<Class<?>, Boolean>());
-    private static int cachedDexBarPx;
+    private static volatile int cachedDexBarPx;
+    private static volatile float cachedDexBarDensity;
+    private static final Map<View, Boolean> WATCHED_STATUS_AREAS =
+            Collections.synchronizedMap(new WeakHashMap<View, Boolean>());
     private static final WeakHashMap<View, Integer> GROWN_ICONS = new WeakHashMap<View, Integer>();
+    private static final WeakHashMap<View, int[]> ORIGINAL_ICON_SIZES = new WeakHashMap<View, int[]>();
     private static volatile Runnable dexStateListener;
 
     private LauncherDexTaskbarHook() {}
@@ -290,14 +337,9 @@ public final class LauncherDexTaskbarHook {
     public static int getContextDisplayId(Context ctx) {
         if (ctx == null) return Display.DEFAULT_DISPLAY;
         try {
-            Method m = contextGetDisplayMethod;
-            if (m == null) {
-                m = Context.class.getMethod("getDisplay");
-                contextGetDisplayMethod = m;
-            }
-            Object d = m.invoke(ctx);
-            if (d instanceof Display) {
-                return ((Display) d).getDisplayId();
+            Display d = ctx.getDisplay();
+            if (d != null) {
+                return d.getDisplayId();
             }
         } catch (Throwable ignored) {}
         return Display.DEFAULT_DISPLAY;
@@ -325,13 +367,8 @@ public final class LauncherDexTaskbarHook {
     public static boolean isBuiltInDisplay(Context ctx) {
         if (ctx == null) return true;
         try {
-            Method m = contextGetDisplayMethod;
-            if (m == null) {
-                m = Context.class.getMethod("getDisplay");
-                contextGetDisplayMethod = m;
-            }
-            Object d = m.invoke(ctx);
-            if (d instanceof Display) {
+            Display d = ctx.getDisplay();
+            if (d != null) {
                 return isBuiltInDisplayObject(d);
             }
         } catch (Throwable ignored) {}
@@ -373,6 +410,11 @@ public final class LauncherDexTaskbarHook {
         if (id < 0) {
             return false;
         }
+        Boolean cached = BUILT_IN_DISPLAY_CACHE.get(Integer.valueOf(id));
+        if (cached != null) {
+            return cached.booleanValue();
+        }
+        boolean builtIn = false;
         try {
             Method m = displayGetTypeMethod;
             if (m == null) {
@@ -382,10 +424,11 @@ public final class LauncherDexTaskbarHook {
             Object type = m.invoke(display);
             if (type instanceof Integer) {
                 // Display.TYPE_INTERNAL == 1 (covers foldable cover/main internal screens)
-                return ((Integer) type).intValue() == 1;
+                builtIn = ((Integer) type).intValue() == 1;
             }
         } catch (Throwable ignored) {}
-        return false;
+        BUILT_IN_DISPLAY_CACHE.put(Integer.valueOf(id), Boolean.valueOf(builtIn));
+        return builtIn;
     }
 
     private static boolean isBuiltInDisplayId(int id) {
@@ -395,28 +438,67 @@ public final class LauncherDexTaskbarHook {
         if (id < 0) {
             return false;
         }
+        Boolean cached = BUILT_IN_DISPLAY_CACHE.get(Integer.valueOf(id));
+        if (cached != null) {
+            return cached.booleanValue();
+        }
         Context context = appContext;
         if (context == null) {
             return false;
         }
         try {
-            Object manager = context.getSystemService("display");
+            DisplayManager manager = (DisplayManager) context.getSystemService(Context.DISPLAY_SERVICE);
             if (manager == null) {
                 return false;
             }
-            Method m = displayManagerGetDisplayMethod;
-            if (m == null) {
-                m = manager.getClass().getMethod("getDisplay", int.class);
-                displayManagerGetDisplayMethod = m;
-            }
-            Object display = m.invoke(manager, Integer.valueOf(id));
+            Display display = manager.getDisplay(id);
             return isBuiltInDisplayObject(display);
         } catch (Throwable ignored) {
             return false;
         }
     }
 
+    private static void registerDisplayListener(Context context) {
+        if (displayListenerRegistered || context == null) {
+            return;
+        }
+        synchronized (BUILT_IN_DISPLAY_CACHE) {
+            if (displayListenerRegistered) {
+                return;
+            }
+            try {
+                DisplayManager dm = (DisplayManager) context.getSystemService(Context.DISPLAY_SERVICE);
+                if (dm != null) {
+                    dm.registerDisplayListener(new DisplayManager.DisplayListener() {
+                        @Override
+                        public void onDisplayAdded(int displayId) {
+                            BUILT_IN_DISPLAY_CACHE.remove(Integer.valueOf(displayId));
+                        }
+
+                        @Override
+                        public void onDisplayRemoved(int displayId) {
+                            BUILT_IN_DISPLAY_CACHE.remove(Integer.valueOf(displayId));
+                            synchronized (HOME_UI_COMPONENTS) {
+                                HOME_UI_COMPONENTS.remove(displayId);
+                            }
+                        }
+
+                        @Override
+                        public void onDisplayChanged(int displayId) {
+                            BUILT_IN_DISPLAY_CACHE.remove(Integer.valueOf(displayId));
+                        }
+                    }, MAIN_HANDLER);
+                    displayListenerRegistered = true;
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
     public static void install(final XC_LoadPackage.LoadPackageParam lpparam) {
+        if (installed) {
+            return;
+        }
+        installed = true;
         LauncherClassResolver.resolve(lpparam.appInfo);
         ClassLoader loader = lpparam.classLoader;
         hookDexSpace(loader, HONEY_SPACE);
@@ -456,6 +538,7 @@ public final class LauncherDexTaskbarHook {
                 Context context = (Context) param.args[0];
                 publish(context);
                 listen(context);
+                registerDisplayListener(context);
                 ModConfig.registerRestartReceiver(context, "launcher");
             }
         });
@@ -648,6 +731,15 @@ public final class LauncherDexTaskbarHook {
                 return isBuiltInDisplayId(id);
             }
             if (COMBINED.equals(name)) {
+                try {
+                    Object focused = info.getClass().getMethod("getFocusedDisplayId").invoke(info);
+                    if (focused instanceof Integer) {
+                        int fid = ((Integer) focused).intValue();
+                        if (fid > Display.DEFAULT_DISPLAY && !isBuiltInDisplayId(fid)) {
+                            return false;
+                        }
+                    }
+                } catch (Throwable ignored) {}
                 int id = ((Integer) info.getClass().getMethod("getPrimaryDisplayId").invoke(info)).intValue();
                 return isBuiltInDisplayId(id);
             }
@@ -674,16 +766,16 @@ public final class LauncherDexTaskbarHook {
 
     private static int wrapTaskbar(ClassLoader loader) {
         LauncherClassResolver.ResolvedClasses resolved = LauncherClassResolver.getCached();
-        boolean useResolvedPkg = resolved != null && !resolved.taskbarPackageClasses.isEmpty();
-        ArrayList<String> names = new ArrayList<String>();
-        if (useResolvedPkg) {
+        LinkedHashSet<String> names = new LinkedHashSet<String>();
+        if (resolved != null && !resolved.taskbarPackageClasses.isEmpty()) {
             names.addAll(resolved.taskbarPackageClasses);
         }
-        for (String name : TaskbarClasses.NAMES) {
-            if (useResolvedPkg && name.startsWith("O6.")) {
-                continue;
+        if (resolved != null && !resolved.concreteTaskbarClasses.isEmpty()) {
+            names.addAll(resolved.concreteTaskbarClasses);
+        } else {
+            for (String name : TaskbarClasses.NAMES) {
+                names.add(name);
             }
-            names.add(name);
         }
         int count = 0;
         for (String name : names) {
@@ -762,28 +854,46 @@ public final class LauncherDexTaskbarHook {
 
     private static void update(boolean on) {
         if (!on && persistedOn && withinStartupGrace()) {
+            if (!graceRecheckPosted) {
+                graceRecheckPosted = true;
+                MAIN_HANDLER.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        Boolean svc = readService(appContext);
+                        if (svc != null) {
+                            update(svc.booleanValue());
+                        } else if (dexFlow != null) {
+                            Object val = readFlow(dexFlow);
+                            if (val instanceof Boolean) {
+                                update(((Boolean) val).booleanValue());
+                            }
+                        }
+                    }
+                }, STARTUP_FALSE_GRACE_MS + 250L);
+            }
             return;
         }
+        int previous;
+        int next = on ? 1 : 0;
         synchronized (LauncherDexTaskbarHook.class) {
-            int next = on ? 1 : 0;
-            int previous = applied;
+            previous = applied;
             internalDex = on;
             applied = next;
             if (previous == next) {
                 return;
             }
-            XposedBridge.log(TAG + ": in-device DeX is " + (on ? "on" : "off"));
-            persist(on);
-            applyStatusBar();
-            Runnable listener = dexStateListener;
-            if (listener != null) {
-                try {
-                    listener.run();
-                } catch (Throwable ignored) {}
-            }
-            if (previous != UNSET && taskbarSeen) {
-                restartLauncher();
-            }
+        }
+        XposedBridge.log(TAG + ": in-device DeX is " + (on ? "on" : "off"));
+        persist(on);
+        applyStatusBar();
+        Runnable listener = dexStateListener;
+        if (listener != null) {
+            try {
+                listener.run();
+            } catch (Throwable ignored) {}
+        }
+        if (previous != UNSET && taskbarSeen) {
+            restartLauncher();
         }
     }
 
@@ -831,18 +941,22 @@ public final class LauncherDexTaskbarHook {
                     ? ((Integer) param.args[1]).intValue()
                     : 0;
             boolean isBarHeight = (resId != 0 && resId == getTaskBarHeightDexId(ctx));
+            int cls = classifyDimen(ctx, resId);
             if (builtIn) {
                 if (!taskbarModsOn()) {
                     return;
                 }
             } else {
+                if (cls == 2) {
+                    return;
+                }
                 float extScale = isBarHeight ? externalHeightScaleFactor : externalScaleFactor;
                 if (Math.abs(extScale - 1f) < 0.005f) {
                     return;
                 }
             }
-            if (DEPTH.get()[0] <= 0 && !Boolean.TRUE.equals(DEX_UI.get())) {
-                if (isKnownNonDexDimen(ctx, resId) || !calledFromDexUi()) {
+            if (DEPTH.get()[0] <= 0 && DEX_UI_DEPTH.get()[0] <= 0) {
+                if (cls < 0 || (cls == 0 && !calledFromDexUi())) {
                     return;
                 }
             }
@@ -852,8 +966,14 @@ public final class LauncherDexTaskbarHook {
                 if (density < 0.5f) {
                     return;
                 }
-                float effectiveScale = isBarHeight ? heightScaleFactor : scaleFactor;
-                px = Math.round(dp * density * effectiveScale);
+                if (cls == 2) {
+                    // Heads-up notification pills and DeX popups always use built-in display
+                    // density (1.0x built-in dp) rather than external 160dpi or taskbar icon scale.
+                    px = Math.round(dp * density);
+                } else {
+                    float effectiveScale = isBarHeight ? heightScaleFactor : scaleFactor;
+                    px = Math.round(dp * density * effectiveScale);
+                }
             } else {
                 float effectiveScale = isBarHeight ? externalHeightScaleFactor : externalScaleFactor;
                 px = Math.max(1, Math.round(dp * effectiveScale));
@@ -878,19 +998,48 @@ public final class LauncherDexTaskbarHook {
         }
     }
 
-    private static boolean isKnownNonDexDimen(Context ctx, int resId) {
+    /**
+     * Returns +2 for DeX panel / heads-up notification dimens (scaled to built-in native density),
+     * +1 for taskbar / status-bar dimens (scaled by density + taskbar scale),
+     * -1 for known non-DeX dimens, and 0 for unknown.
+     */
+    private static int classifyDimen(Context ctx, int resId) {
         if (resId == 0) {
-            return false;
+            return 0;
         }
-        Boolean cached = DIMEN_NON_DEX_CACHE.get(Integer.valueOf(resId));
+        Integer cached = DIMEN_CLASS_CACHE.get(Integer.valueOf(resId));
         if (cached != null) {
-            return cached.booleanValue();
+            return cached.intValue();
         }
-        boolean nonDex = false;
+        int cls = 0;
         try {
             String name = ctx.getResources().getResourceEntryName(resId);
             if (name != null) {
-                nonDex = name.startsWith("workspace_")
+                if (name.startsWith("notification_")
+                        || name.startsWith("group_notification_")
+                        || name.startsWith("grouped_notification_")
+                        || name.startsWith("no_notifications_")
+                        || name.startsWith("dexpanel_")
+                        || name.startsWith("dex_popup_")
+                        || name.startsWith("desk_panel_")
+                        || name.startsWith("quick_setting_")
+                        || name.startsWith("qs_")
+                        || name.startsWith("volume_")
+                        || name.startsWith("calendar_")
+                        || name.startsWith("action_center_")
+                        || name.startsWith("more_task_")
+                        || "panel_corner_radius".equals(name)
+                        || "panel_stroke_width".equals(name)
+                        || "main_ui_top_margin_dex".equals(name)) {
+                    cls = 2;
+                } else if (name.startsWith("task_bar_")
+                        || name.startsWith("taskbar_")
+                        || name.startsWith("dex_")
+                        || name.startsWith("status_panel_")
+                        || name.startsWith("status_icon_")
+                        || name.startsWith("battery_")) {
+                    cls = 1;
+                } else if (name.startsWith("workspace_")
                         || name.startsWith("applist_")
                         || name.startsWith("apps_")
                         || name.startsWith("folder_")
@@ -901,16 +1050,17 @@ public final class LauncherDexTaskbarHook {
                         || name.startsWith("minus_one_")
                         || name.startsWith("screen_grid_")
                         || name.startsWith("cell_layout_")
-                        || name.startsWith("drag_guide_");
+                        || name.startsWith("drag_guide_")) {
+                    cls = -1;
+                }
             }
         } catch (Throwable ignored) {}
-        DIMEN_NON_DEX_CACHE.putIfAbsent(Integer.valueOf(resId), Boolean.valueOf(nonDex));
-        return nonDex;
+        DIMEN_CLASS_CACHE.putIfAbsent(Integer.valueOf(resId), Integer.valueOf(cls));
+        return cls;
     }
 
     private static boolean calledFromDexUi() {
         LauncherClassResolver.ResolvedClasses resolved = LauncherClassResolver.getCached();
-        String[] prefixes = resolved != null ? resolved.getDexUiPrefixArray() : null;
         StackTraceElement[] stack = new Throwable().getStackTrace();
         int limit = stack.length < 24 ? stack.length : 24;
         for (int i = 2; i < limit; i++) {
@@ -918,11 +1068,9 @@ public final class LauncherDexTaskbarHook {
             if (name.indexOf("taskbar") >= 0 || name.indexOf("dexpanel") >= 0) {
                 return true;
             }
-            if (prefixes != null) {
-                for (int j = 0; j < prefixes.length; j++) {
-                    if (name.startsWith(prefixes[j])) {
-                        return true;
-                    }
+            if (resolved != null && (!resolved.dexUiClassNames.isEmpty() || resolved.getDexUiPrefixArray() != null)) {
+                if (resolved.isDexUiClassName(name)) {
+                    return true;
                 }
             } else if (name.startsWith("p4.")
                     || name.startsWith("R6.") || name.startsWith("T6.")
@@ -949,10 +1097,11 @@ public final class LauncherDexTaskbarHook {
         int extDpi = ModConfig.getInt(context, ModConfig.KEY_EXTERNAL_DEX_DPI_SCALE, ModConfig.DPI_SCALE_DEFAULT);
         int panelMode = ModConfig.getInt(context, ModConfig.KEY_STATUS_PANEL_MODE, 0);
 
-        String signature = scale + "/" + heightScale + "/" + (enabled ? 1 : 0)
-                + "/" + (taskbar ? 1 : 0) + "/" + (forceDex ? 1 : 0)
-                + "/" + extScale + "x" + extHeightScale;
-        boolean changed;
+        String internalSig = scale + "/" + heightScale + "/" + (enabled ? 1 : 0)
+                + "/" + (taskbar ? 1 : 0) + "/" + (forceDex ? 1 : 0);
+        String externalSig = (enabled ? 1 : 0) + "/" + extScale + "x" + extHeightScale;
+        boolean internalChanged;
+        boolean externalChanged;
         boolean extDpiChanged;
         synchronized (LauncherDexTaskbarHook.class) {
             scalePercent = scale;
@@ -970,17 +1119,20 @@ public final class LauncherDexTaskbarHook {
             showFinderBtn = finder;
             externalShowFinderBtn = extFinder;
             statusPanelMode = panelMode;
-            settingsLoaded = true;
-            changed = appliedOptions != null && !appliedOptions.equals(signature);
-            appliedOptions = signature;
+            internalChanged = appliedInternalSig != null && !appliedInternalSig.equals(internalSig);
+            externalChanged = appliedExternalSig != null && !appliedExternalSig.equals(externalSig);
+            appliedInternalSig = internalSig;
+            appliedExternalSig = externalSig;
             extDpiChanged = externalDpiInitialized && extDpi != externalDpiScale;
             externalDpiScale = extDpi;
             externalDpiInitialized = true;
         }
-        XposedBridge.log(TAG + ": settings " + signature);
+        XposedBridge.log(TAG + ": settings " + internalSig + " | ext=" + externalSig);
         applyStatusBar();
         updateFinderButtonVisibility();
-        if (changed) {
+        boolean needScaleRestart = (internalChanged && (dexOn() || taskbarSeen))
+                || (externalChanged && hasActiveExternalDisplay());
+        if (needScaleRestart) {
             restartForScale();
         } else if (extDpiChanged && hasActiveExternalDisplay()) {
             MAIN_HANDLER.removeCallbacks(EXTERNAL_DPI_RESTART_RUNNABLE);
@@ -988,26 +1140,61 @@ public final class LauncherDexTaskbarHook {
         }
     }
 
-    private static void updateFinderButtonVisibility() {
-        applyFinderVisibility(finderButtonRef, (!taskbarModsOn() || showFinderBtn) ? View.VISIBLE : View.GONE);
-        applyFinderVisibility(externalFinderButtonRef, (!modsEnabled || externalShowFinderBtn) ? View.VISIBLE : View.GONE);
-    }
-
-    private static void applyFinderVisibility(WeakReference<View> ref, final int vis) {
-        final View finderView = ref == null ? null : ref.get();
-        if (finderView == null) {
+    private static void trackFinderView(View fv, boolean builtIn) {
+        if (fv == null) {
             return;
         }
-        try {
-            finderView.post(new Runnable() {
-                @Override
-                public void run() {
-                    try {
-                        finderView.setVisibility(vis);
-                    } catch (Throwable ignored) {}
+        Map<View, Integer> map = builtIn ? BUILTIN_FINDER_VIEWS : EXTERNAL_FINDER_VIEWS;
+        synchronized (map) {
+            if (!map.containsKey(fv)) {
+                map.put(fv, Integer.valueOf(fv.getVisibility()));
+            }
+        }
+        boolean hide = builtIn ? (taskbarModsOn() && !showFinderBtn) : (modsEnabled && !externalShowFinderBtn);
+        if (hide) {
+            fv.setVisibility(View.GONE);
+        } else {
+            Integer orig = map.get(fv);
+            if (orig != null && fv.getVisibility() == View.GONE) {
+                fv.setVisibility(orig.intValue());
+            }
+        }
+    }
+
+    private static void updateFinderButtonVisibility() {
+        applyFinderVisibilityMap(BUILTIN_FINDER_VIEWS, taskbarModsOn() && !showFinderBtn);
+        applyFinderVisibilityMap(EXTERNAL_FINDER_VIEWS, modsEnabled && !externalShowFinderBtn);
+    }
+
+    private static void applyFinderVisibilityMap(Map<View, Integer> map, final boolean hide) {
+        final ArrayList<View> views = new ArrayList<View>();
+        final ArrayList<Integer> originals = new ArrayList<Integer>();
+        synchronized (map) {
+            for (Map.Entry<View, Integer> entry : map.entrySet()) {
+                if (entry.getKey() != null) {
+                    views.add(entry.getKey());
+                    originals.add(entry.getValue());
                 }
-            });
-        } catch (Throwable ignored) {}
+            }
+        }
+        for (int i = 0; i < views.size(); i++) {
+            final View fv = views.get(i);
+            final int origVis = originals.get(i) != null ? originals.get(i).intValue() : View.VISIBLE;
+            try {
+                fv.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            if (hide) {
+                                fv.setVisibility(View.GONE);
+                            } else if (fv.getVisibility() == View.GONE) {
+                                fv.setVisibility(origVis);
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                });
+            } catch (Throwable ignored) {}
+        }
     }
 
     private static int clamp(int value, int min, int max) {
@@ -1031,7 +1218,7 @@ public final class LauncherDexTaskbarHook {
         boolean effects = modsEnabled && dexOn();
         boolean taskbarEffects = taskbarModsOn();
         writeEffects(context, effects);
-        ensureNotificationAccess(context, taskbarEffects);
+        ensureNotificationAccess(context, taskbarEffects || hasActiveExternalDisplay());
         boolean want = taskbarEffects && hideStatusBar;
         writeStatusInset(context, want);
         try {
@@ -1078,18 +1265,18 @@ public final class LauncherDexTaskbarHook {
     private static void ensureNotificationAccess(Context context, boolean on) {
         try {
             String component = LAUNCHER + "/" + DEX_LISTENER;
-            Class<?> secure = Class.forName("android.provider.Settings$Secure");
-            Class<?> resolver = Class.forName("android.content.ContentResolver");
-            Object current = secure.getMethod("getString", resolver, String.class).invoke(
-                    null, context.getContentResolver(), "enabled_notification_listeners");
-            String now = current instanceof String ? (String) current : "";
+            String now = Settings.Secure.getString(
+                    context.getContentResolver(), "enabled_notification_listeners");
+            if (now == null) {
+                now = "";
+            }
             String next = withListener(now, component, on);
             if (next.equals(now)) {
                 return;
             }
-            Object wrote = secure.getMethod("putString", resolver, String.class, String.class).invoke(
-                    null, context.getContentResolver(), "enabled_notification_listeners", next);
-            if (!Boolean.TRUE.equals(wrote)) {
+            boolean wrote = Settings.Secure.putString(
+                    context.getContentResolver(), "enabled_notification_listeners", next);
+            if (!wrote) {
                 return;
             }
             rebindRequested = false;
@@ -1215,6 +1402,28 @@ public final class LauncherDexTaskbarHook {
         }
     }
 
+    private static int resolveComponentDisplayId(Object component) {
+        if (component == null) {
+            return Display.DEFAULT_DISPLAY;
+        }
+        try {
+            Object info = XposedHelpers.callMethod(component, "getHoneySpaceInfo");
+            if (info != null) {
+                Object id = XposedHelpers.callMethod(info, "getDisplayId");
+                if (id instanceof Integer) {
+                    return ((Integer) id).intValue();
+                }
+            }
+        } catch (Throwable ignored) {}
+        try {
+            Object ctx = XposedHelpers.callMethod(component, "getContext");
+            if (ctx instanceof Context) {
+                return getContextDisplayId((Context) ctx);
+            }
+        } catch (Throwable ignored) {}
+        return Display.DEFAULT_DISPLAY;
+    }
+
     private static void hookSuperKey(ClassLoader loader) {
         try {
             XposedHelpers.findAndHookMethod(
@@ -1224,7 +1433,15 @@ public final class LauncherDexTaskbarHook {
                     new XC_MethodHook() {
                         @Override
                         protected void afterHookedMethod(MethodHookParam param) {
-                            homeUiComponent = param.thisObject;
+                            Object comp = param.thisObject;
+                            int dispId = resolveComponentDisplayId(comp);
+                            WeakReference<Object> ref = new WeakReference<Object>(comp);
+                            synchronized (HOME_UI_COMPONENTS) {
+                                HOME_UI_COMPONENTS.put(dispId, ref);
+                            }
+                            if (isBuiltInDisplayId(dispId)) {
+                                defaultHomeUiComponent = ref;
+                            }
                         }
                     });
         } catch (Throwable error) {
@@ -1250,7 +1467,7 @@ public final class LauncherDexTaskbarHook {
     private static final XC_MethodHook SUPER_KEY = new XC_MethodHook() {
         @Override
         protected void beforeHookedMethod(MethodHookParam param) {
-            if (!modsEnabled || !dexOn() || param.args == null || param.args[0] == null) {
+            if (!taskbarModsOn() || param.args == null || param.args[0] == null) {
                 return;
             }
             try {
@@ -1259,7 +1476,20 @@ public final class LauncherDexTaskbarHook {
                 if (type != 21) {
                     return;
                 }
-                if (openDexAppDrawer()) {
+                int targetDispId = Display.DEFAULT_DISPLAY;
+                try {
+                    Object dispObj = XposedHelpers.callMethod(param.args[0], "getDisplayId");
+                    if (dispObj instanceof Integer) {
+                        int d = ((Integer) dispObj).intValue();
+                        if (d >= 0) {
+                            if (!isBuiltInDisplayId(d)) {
+                                return;
+                            }
+                            targetDispId = d;
+                        }
+                    }
+                } catch (Throwable ignored) {}
+                if (openDexAppDrawer(targetDispId)) {
                     param.setResult(null);
                 }
             } catch (Throwable ignored) {}
@@ -1268,8 +1498,19 @@ public final class LauncherDexTaskbarHook {
 
     /** Opens the DeX taskbar app drawer instead of the full-screen home app drawer. */
     @SuppressWarnings({"unchecked", "rawtypes"})
-    private static boolean openDexAppDrawer() {
-        Object component = homeUiComponent;
+    private static boolean openDexAppDrawer(int displayId) {
+        Object component = null;
+        synchronized (HOME_UI_COMPONENTS) {
+            WeakReference<Object> ref = HOME_UI_COMPONENTS.get(displayId);
+            component = ref == null ? null : ref.get();
+            if (component == null) {
+                ref = HOME_UI_COMPONENTS.get(Display.DEFAULT_DISPLAY);
+                component = ref == null ? null : ref.get();
+            }
+        }
+        if (component == null && defaultHomeUiComponent != null) {
+            component = defaultHomeUiComponent.get();
+        }
         if (component == null) {
             return false;
         }
@@ -1319,10 +1560,22 @@ public final class LauncherDexTaskbarHook {
 
     private static void hookPanelClicks(ClassLoader loader) {
         LauncherClassResolver.ResolvedClasses resolved = LauncherClassResolver.getCached();
-        String statusBindingCls = (resolved != null && resolved.statusPanelBindingClass != null)
-                ? resolved.statusPanelBindingClass : "J6.f";
-        String taskbarBindingCls = (resolved != null && resolved.taskbarBindingClass != null)
-                ? resolved.taskbarBindingClass : "J6.b";
+        ArrayList<String> statusBindings = new ArrayList<String>();
+        if (resolved != null && !resolved.statusPanelBindingClasses.isEmpty()) {
+            statusBindings.addAll(resolved.statusPanelBindingClasses);
+        } else if (resolved != null && resolved.statusPanelBindingClass != null) {
+            statusBindings.add(resolved.statusPanelBindingClass);
+        } else {
+            statusBindings.add("J6.f");
+        }
+        ArrayList<String> taskbarBindings = new ArrayList<String>();
+        if (resolved != null && !resolved.taskbarBindingClasses.isEmpty()) {
+            taskbarBindings.addAll(resolved.taskbarBindingClasses);
+        } else if (resolved != null && resolved.taskbarBindingClass != null) {
+            taskbarBindings.add(resolved.taskbarBindingClass);
+        } else {
+            taskbarBindings.add("J6.b");
+        }
         String repoCls = (resolved != null && resolved.notificationRepoClass != null)
                 ? resolved.notificationRepoClass : "F4.h";
         String countMethod = (resolved != null && resolved.notificationCountMethod != null)
@@ -1334,61 +1587,63 @@ public final class LauncherDexTaskbarHook {
         String panelEnumCls = (resolved != null && resolved.dexPanelEnumClass != null)
                 ? resolved.dexPanelEnumClass : "p4.c";
 
-        try {
-            XposedHelpers.findAndHookMethod(statusBindingCls, loader, "executeBindings", new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    if (!isBuiltInBinding(param.thisObject)) {
-                        return;
-                    }
-                    int attached = attachNamedClicks(
+        XC_MethodHook statusBindingHook = new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                if (!isBuiltInBinding(param.thisObject)) {
+                    return;
+                }
+                int attached = attachNamedClicks(
+                        param.thisObject,
+                        new String[] {"c", "e", "h", "i", "j", "m"},
+                        new String[] {"y", "v", "u", "x", "w", "t"});
+                if (!loggedClickHook) {
+                    loggedClickHook = true;
+                    XposedBridge.log(TAG + ": status clicks attached " + attached);
+                }
+                attachNotificationBadge(param.thisObject);
+                fixBatteryIcon(param.thisObject);
+            }
+        };
+        for (int i = 0; i < statusBindings.size(); i++) {
+            String statusBindingCls = statusBindings.get(i);
+            try {
+                XposedHelpers.findAndHookMethod(statusBindingCls, loader, "executeBindings", statusBindingHook);
+            } catch (Throwable error) {
+                XposedBridge.log(TAG + ": could not hook status clicks (" + statusBindingCls + "): " + error);
+            }
+            try {
+                XposedHelpers.findAndHookMethod(
+                        statusBindingCls, loader, "_internalCallbackOnClick", int.class, View.class, STATUS_CLICK);
+            } catch (Throwable error) {
+                XposedBridge.log(TAG + ": could not watch status click (" + statusBindingCls + "): " + error);
+            }
+        }
+        XC_MethodHook taskbarBindingHook = new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                boolean builtIn = isBuiltInBinding(param.thisObject);
+                if (builtIn) {
+                    attachNamedClicks(
                             param.thisObject,
-                            new String[] {"c", "e", "h", "i", "j", "m"},
-                            new String[] {"y", "v", "u", "x", "w", "t"});
-                    if (!loggedClickHook) {
-                        loggedClickHook = true;
-                        XposedBridge.log(TAG + ": status clicks attached " + attached);
-                    }
-                    attachNotificationBadge(param.thisObject);
-                    fixBatteryIcon(param.thisObject);
+                            new String[] {"c", "f"},
+                            new String[] {"v", "w"});
                 }
-            });
-        } catch (Throwable error) {
-            XposedBridge.log(TAG + ": could not hook status clicks: " + error);
-        }
-        try {
-            XposedHelpers.findAndHookMethod(taskbarBindingCls, loader, "executeBindings", new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    boolean builtIn = isBuiltInBinding(param.thisObject);
-                    if (builtIn) {
-                        attachNamedClicks(
-                                param.thisObject,
-                                new String[] {"c", "f"},
-                                new String[] {"v", "w"});
+                try {
+                    View fv = findBindingViewByEntry(param.thisObject, "c", "finder");
+                    if (fv != null) {
+                        trackFinderView(fv, isBuiltInView(fv));
                     }
-                    try {
-                        View fv = findBindingViewByEntry(param.thisObject, "c", "finder");
-                        if (fv != null) {
-                            if (isBuiltInView(fv)) {
-                                finderButtonRef = new WeakReference<View>(fv);
-                                fv.setVisibility((!taskbarModsOn() || showFinderBtn) ? View.VISIBLE : View.GONE);
-                            } else {
-                                externalFinderButtonRef = new WeakReference<View>(fv);
-                                fv.setVisibility((!modsEnabled || externalShowFinderBtn) ? View.VISIBLE : View.GONE);
-                            }
-                        }
-                    } catch (Throwable ignored) {}
-                }
-            });
-        } catch (Throwable error) {
-            XposedBridge.log(TAG + ": could not hook finder clicks: " + error);
-        }
-        try {
-            XposedHelpers.findAndHookMethod(
-                    statusBindingCls, loader, "_internalCallbackOnClick", int.class, View.class, STATUS_CLICK);
-        } catch (Throwable error) {
-            XposedBridge.log(TAG + ": could not watch status click: " + error);
+                } catch (Throwable ignored) {}
+            }
+        };
+        for (int i = 0; i < taskbarBindings.size(); i++) {
+            String taskbarBindingCls = taskbarBindings.get(i);
+            try {
+                XposedHelpers.findAndHookMethod(taskbarBindingCls, loader, "executeBindings", taskbarBindingHook);
+            } catch (Throwable error) {
+                XposedBridge.log(TAG + ": could not hook finder clicks (" + taskbarBindingCls + "): " + error);
+            }
         }
         try {
             Class<?> repo = Class.forName(repoCls, false, loader);
@@ -1450,53 +1705,82 @@ public final class LauncherDexTaskbarHook {
         try {
             Class<?> mgrType = Class.forName(panelMgrCls, false, loader);
             Class<?> enumType = Class.forName(panelEnumCls, false, loader);
-            Method toggleMethod = null;
-            try {
-                toggleMethod = mgrType.getDeclaredMethod("b", enumType);
-            } catch (NoSuchMethodException ignored) {
-                for (Method candidate : mgrType.getDeclaredMethods()) {
-                    Class<?>[] params = candidate.getParameterTypes();
-                    if (params.length == 1 && params[0] == enumType && !"a".equals(candidate.getName())) {
-                        toggleMethod = candidate;
-                        break;
+            LinkedHashSet<Method> toggleMethods = new LinkedHashSet<Method>();
+            if (resolved != null && !resolved.dexPanelToggleMethods.isEmpty()) {
+                for (int i = 0; i < resolved.dexPanelToggleMethods.size(); i++) {
+                    String mName = resolved.dexPanelToggleMethods.get(i);
+                    if ("a".equals(mName)) continue;
+                    try {
+                        toggleMethods.add(mgrType.getDeclaredMethod(mName, enumType));
+                    } catch (NoSuchMethodException ignored) {}
+                }
+            }
+            if (toggleMethods.isEmpty()) {
+                try {
+                    toggleMethods.add(mgrType.getDeclaredMethod("b", enumType));
+                } catch (NoSuchMethodException ignored) {
+                    for (Method candidate : mgrType.getDeclaredMethods()) {
+                        Class<?>[] params = candidate.getParameterTypes();
+                        if (params.length == 1 && params[0] == enumType && !"a".equals(candidate.getName())) {
+                            toggleMethods.add(candidate);
+                        }
                     }
                 }
             }
-            if (toggleMethod != null) {
-                XposedBridge.hookMethod(toggleMethod, new XC_MethodHook() {
-                    @Override
-                    protected void beforeHookedMethod(MethodHookParam param) {
-                        boolean builtInPanel = (SystemClock.uptimeMillis() - lastStatusClickMs < 1500L)
-                                ? lastStatusClickBuiltIn : true;
-                        if (!builtInPanel) {
+            XC_MethodHook panelToggleHook = new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    boolean builtInPanel = isPanelManagerBuiltIn(param.thisObject);
+                    if (!builtInPanel) {
+                        return;
+                    }
+                    lastPanelManagerRef = new WeakReference<Object>(param.thisObject);
+                    if (taskbarModsOn() && statusPanelMode == 1
+                            && param.args != null && param.args.length > 0 && param.args[0] instanceof Enum) {
+                        String panelName = ((Enum<?>) param.args[0]).name();
+                        if ("NOTIFICATION".equals(panelName) || "QUICK_SETTINGS".equals(panelName)) {
+                            closeOpenDexPanels(param.thisObject);
+                            expandSystemShade("QUICK_SETTINGS".equals(panelName));
+                            param.setResult(null);
                             return;
                         }
-                        if (taskbarModsOn() && statusPanelMode == 1
-                                && param.args != null && param.args.length > 0 && param.args[0] instanceof Enum) {
-                            String panelName = ((Enum<?>) param.args[0]).name();
-                            if ("NOTIFICATION".equals(panelName) || "QUICK_SETTINGS".equals(panelName)) {
-                                closeOpenDexPanels(param.thisObject);
-                                expandSystemShade("QUICK_SETTINGS".equals(panelName));
-                                param.setResult(null);
-                                return;
-                            }
-                        }
-                        DEX_UI.set(Boolean.TRUE);
-                        DEX_UI_BUILTIN.set(Boolean.TRUE);
-                        fillPanelList(param.thisObject);
-                        startPanelServices(param.thisObject);
                     }
+                    DEX_UI_DEPTH.get()[0]++;
+                    DEX_UI_BUILTIN_DEPTH.get()[0]++;
+                    fillPanelList(param.thisObject);
+                    startPanelServices(param.thisObject);
+                }
 
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) {
-                        DEX_UI.remove();
-                        DEX_UI_BUILTIN.remove();
-                    }
-                });
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    int[] d1 = DEX_UI_DEPTH.get();
+                    if (d1[0] > 0) d1[0]--;
+                    int[] d2 = DEX_UI_BUILTIN_DEPTH.get();
+                    if (d2[0] > 0) d2[0]--;
+                }
+            };
+            for (Method toggleMethod : toggleMethods) {
+                XposedBridge.hookMethod(toggleMethod, panelToggleHook);
             }
         } catch (Throwable error) {
             XposedBridge.log(TAG + ": could not hook panel toggle: " + error);
         }
+    }
+
+    private static boolean isPanelManagerBuiltIn(Object manager) {
+        if (manager != null) {
+            Object ctxObj = findFieldByType(manager, "android.content.Context", "context");
+            if (ctxObj instanceof Context) {
+                try {
+                    Display d = ((Context) ctxObj).getDisplay();
+                    if (d != null) {
+                        return isBuiltInDisplayObject(d);
+                    }
+                } catch (Throwable ignored) {}
+            }
+        }
+        return (SystemClock.uptimeMillis() - lastStatusClickMs < 1500L)
+                ? lastStatusClickBuiltIn : true;
     }
 
     private static volatile long lastShadeTriggerMs;
@@ -1521,9 +1805,19 @@ public final class LauncherDexTaskbarHook {
             int key = ((Integer) param.args[0]).intValue();
             String entry = (param.args.length > 1 && param.args[1] instanceof View)
                     ? entryName((View) param.args[1]) : null;
-            boolean isNotif = entry != null ? entry.contains("notif") : (key == 4);
-            boolean isQs = entry != null ? (entry.contains("quick") || entry.contains("setting")) : (key == 5);
+            boolean isNotif = entry != null
+                    ? entry.contains("noti")
+                    : (key == 4);
+            boolean isQs = entry != null
+                    ? (entry.contains("quick") || entry.contains("qs") || entry.contains("setting"))
+                    : (key == 5);
+            if (!isNotif && !isQs) {
+                isNotif = (key == 4);
+                isQs = (key == 5);
+            }
             if (statusPanelMode == 1 && (isNotif || isQs)) {
+                WeakReference<Object> mgrRef = lastPanelManagerRef;
+                closeOpenDexPanels(mgrRef == null ? null : mgrRef.get());
                 expandSystemShade(isQs);
                 param.setResult(null);
                 return;
@@ -1535,21 +1829,23 @@ public final class LauncherDexTaskbarHook {
     };
 
     private static void closeOpenDexPanels(Object manager) {
-        if (manager == null) return;
-        try {
-            Object map = findPanelMap(manager);
-            if (map instanceof Map) {
-                for (Object provider : ((Map<?, ?>) map).values()) {
-                    if (provider == null) continue;
-                    Object panel = provider.getClass().getMethod("get").invoke(provider);
-                    if (panel != null) {
-                        try {
-                            panel.getClass().getMethod("d").invoke(panel);
-                        } catch (Throwable ignored) {}
-                    }
-                }
+        ArrayList<Object> panels;
+        synchronized (OPENED_PANELS) {
+            if (OPENED_PANELS.isEmpty()) {
+                return;
             }
-        } catch (Throwable ignored) {}
+            panels = new ArrayList<Object>(OPENED_PANELS);
+        }
+        for (int i = 0; i < panels.size(); i++) {
+            Object panel = panels.get(i);
+            if (panel == null) continue;
+            try {
+                Method dismiss = noArg(panel.getClass(), "d");
+                if (dismiss != null) {
+                    dismiss.invoke(panel);
+                }
+            } catch (Throwable ignored) {}
+        }
     }
 
     @SuppressWarnings("WrongConstant")
@@ -1599,36 +1895,37 @@ public final class LauncherDexTaskbarHook {
             int raw = rawOut[0];
             if (raw == 0 && notifPublishTries < 4) {
                 notifPublishTries++;
-                new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+                MAIN_HANDLER.postDelayed(new Runnable() {
                     @Override
                     public void run() {
                         publishDexNotifications();
                     }
-                }, 700);
+                }, 700L);
                 return;
             }
-            Class<?> sbnType = Class.forName("android.service.notification.StatusBarNotification");
-            Object array = java.lang.reflect.Array.newInstance(sbnType, kept.size());
-            for (int i = 0; i < kept.size(); i++) {
-                java.lang.reflect.Array.set(array, i, kept.get(i));
+            if (raw > 0) {
+                notifPublishTries = 0;
             }
-            Class<?> intentType = Class.forName("android.content.Intent");
-            Object intent = intentType.getConstructor(String.class).newInstance(
-                    "ACTION_NOTIFICATION_LISTENER_CONNECTED");
-            Class<?> parcelable = Class.forName("android.os.Parcelable");
-            Class<?> parcelArray = java.lang.reflect.Array.newInstance(parcelable, 0).getClass();
-            intentType.getMethod("putExtra", String.class, parcelArray).invoke(intent, "data", array);
+            StatusBarNotification[] array = new StatusBarNotification[kept.size()];
+            for (int i = 0; i < kept.size(); i++) {
+                array[i] = (StatusBarNotification) kept.get(i);
+            }
+            Intent intent = new Intent("ACTION_NOTIFICATION_LISTENER_CONNECTED");
+            intent.putExtra("data", array);
             Object ranking = listener.getClass().getMethod("getCurrentRanking").invoke(listener);
-            intentType.getMethod("putExtra", String.class, parcelable).invoke(intent, "rank", ranking);
+            if (ranking instanceof Parcelable) {
+                intent.putExtra("rank", (Parcelable) ranking);
+            }
             Object filter = listener.getClass().getMethod("getCurrentInterruptionFilter").invoke(listener);
-            intentType.getMethod("putExtra", String.class, int.class).invoke(
-                    intent, "interruptionFilter", filter);
+            if (filter instanceof Integer) {
+                intent.putExtra("interruptionFilter", ((Integer) filter).intValue());
+            }
             Object app = listener.getClass().getMethod("getApplicationContext").invoke(listener);
             Class<?> broadcasts = Class.forName(
                     "androidx.localbroadcastmanager.content.LocalBroadcastManager",
                     false, listener.getClass().getClassLoader());
             Object manager = broadcasts.getMethod("getInstance", Context.class).invoke(null, app);
-            broadcasts.getMethod("sendBroadcast", intentType).invoke(manager, intent);
+            broadcasts.getMethod("sendBroadcast", Intent.class).invoke(manager, intent);
             if (!repoCountActive) {
                 publishNotificationCount(countActiveNotifications(kept));
             }
@@ -1679,13 +1976,6 @@ public final class LauncherDexTaskbarHook {
             }
             kept.add(item);
         }
-        if (kept.isEmpty() && raw > 0) {
-            for (Object item : items) {
-                if (item != null) {
-                    kept.add(item);
-                }
-            }
-        }
         if (rawOut != null && rawOut.length > 0) {
             rawOut[0] = raw;
         }
@@ -1732,11 +2022,7 @@ public final class LauncherDexTaskbarHook {
 
     private static void requestNotificationRebind() {
         try {
-            Class<?> service = Class.forName("android.service.notification.NotificationListenerService");
-            Class<?> component = Class.forName("android.content.ComponentName");
-            Object name = component.getConstructor(String.class, String.class).newInstance(
-                    LAUNCHER, DEX_LISTENER);
-            service.getMethod("requestRebind", component).invoke(null, name);
+            NotificationListenerService.requestRebind(new ComponentName(LAUNCHER, DEX_LISTENER));
         } catch (Throwable ignored) {}
     }
 
@@ -1765,7 +2051,7 @@ public final class LauncherDexTaskbarHook {
             XposedBridge.log(TAG + ": notification badge count -> " + count
                     + (repoCountActive ? " (repo)" : " (listener)"));
         }
-        new Handler(Looper.getMainLooper()).post(new Runnable() {
+        MAIN_HANDLER.post(new Runnable() {
             @Override
             public void run() {
                 paintNotificationBadges();
@@ -1799,7 +2085,7 @@ public final class LauncherDexTaskbarHook {
         if (!taskbarModsOn()) {
             return;
         }
-        View button = findBindingViewByEntry(binding, "e", "notif");
+        View button = findBindingViewByEntry(binding, "e", "noti");
         if (!(button instanceof ViewGroup) || !isBuiltInView(button)) {
             return;
         }
@@ -1813,27 +2099,48 @@ public final class LauncherDexTaskbarHook {
         }
         try {
             Context context = group.getContext();
+            float sf = Math.max(0.75f, Math.min(1.35f, scaleFactor));
             TextView badge = new TextView(context);
-            badge.setTextSize(10f);
-            badge.setPadding(dp(context, 3), 0, dp(context, 3), 0);
+            badge.setTextSize(10f * sf);
+            int padH = Math.max(1, Math.round(dp(context, 3) * sf));
+            int minSide = Math.max(1, Math.round(dp(context, 14) * sf));
+            badge.setPadding(padH, 0, padH, 0);
             badge.setTextColor(0xFFFFFFFF);
             badge.setGravity(Gravity.CENTER);
-            badge.setMinWidth(dp(context, 14));
-            badge.setMinHeight(dp(context, 14));
+            badge.setMinWidth(minSide);
+            badge.setMinHeight(minSide);
             badge.setClickable(false);
             GradientDrawable dot = new GradientDrawable();
             dot.setShape(GradientDrawable.OVAL);
             dot.setColor(0xFFE53935);
             badge.setBackground(dot);
-            FrameLayout.LayoutParams layout = new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            layout.gravity = Gravity.TOP | Gravity.END;
+            ViewGroup.LayoutParams layout;
+            if (group instanceof FrameLayout) {
+                FrameLayout.LayoutParams flp = new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                flp.gravity = Gravity.TOP | Gravity.END;
+                layout = flp;
+            } else if (group instanceof LinearLayout) {
+                LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                llp.gravity = Gravity.TOP | Gravity.END;
+                layout = llp;
+            } else {
+                layout = new ViewGroup.MarginLayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            }
             group.addView(badge, layout);
             synchronized (NOTIFICATION_BADGES) {
                 NOTIFICATION_BADGES.put(group, new WeakReference<TextView>(badge));
             }
             if (!repoCountActive && dexListener != null) {
-                refreshNotificationCountFromListener(dexListener);
+                final Object listenerSnap = dexListener;
+                MAIN_HANDLER.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        refreshNotificationCountFromListener(listenerSnap);
+                    }
+                });
             }
             paintNotificationBadges();
         } catch (Throwable error) {
@@ -1866,12 +2173,7 @@ public final class LauncherDexTaskbarHook {
     }
 
     private static int dp(Context context, int value) {
-        float density = 2f;
-        try {
-            Object resources = context.getClass().getMethod("getResources").invoke(context);
-            Object metrics = resources.getClass().getMethod("getDisplayMetrics").invoke(resources);
-            density = metrics.getClass().getField("density").getFloat(metrics);
-        } catch (Throwable ignored) {}
+        float density = contextDensity(context);
         if (density < 1f) {
             density = 1f;
         }
@@ -1882,6 +2184,7 @@ public final class LauncherDexTaskbarHook {
         @Override
         protected void afterHookedMethod(MethodHookParam param) {
             dexListener = param.thisObject;
+            notifPublishTries = 0;
             if (!loggedListener) {
                 loggedListener = true;
                 XposedBridge.log(TAG + ": notification listener connected");
@@ -1897,6 +2200,14 @@ public final class LauncherDexTaskbarHook {
         protected void afterHookedMethod(MethodHookParam param) {
             if (dexListener == param.thisObject) {
                 dexListener = null;
+                repoCountActive = false;
+                notificationCount = 0;
+                MAIN_HANDLER.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        paintNotificationBadges();
+                    }
+                });
             }
         }
     };
@@ -1929,30 +2240,14 @@ public final class LauncherDexTaskbarHook {
 
     private static final XC_MethodHook SAFE_TILE_UPDATE = new XC_MethodHook() {
         @Override
-        protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-            if (Boolean.TRUE.equals(IN_TILE_UPDATE.get())) {
-                return;
-            }
-            IN_TILE_UPDATE.set(Boolean.TRUE);
-            try {
-                try {
-                    XposedBridge.invokeOriginalMethod(param.method, param.thisObject, param.args);
-                } catch (InvocationTargetException error) {
-                    Throwable cause = error.getCause();
-                    if (cause instanceof IndexOutOfBoundsException) {
-                        if (!loggedQsGuard) {
-                            loggedQsGuard = true;
-                            XposedBridge.log(TAG + ": ignored empty quick settings update");
-                        }
-                    } else if (cause != null) {
-                        throw cause;
-                    } else {
-                        throw error;
-                    }
+        protected void afterHookedMethod(MethodHookParam param) {
+            Throwable thrown = param.getThrowable();
+            if (thrown instanceof IndexOutOfBoundsException) {
+                param.setThrowable(null);
+                if (!loggedQsGuard) {
+                    loggedQsGuard = true;
+                    XposedBridge.log(TAG + ": ignored empty quick settings update");
                 }
-                param.setResult(null);
-            } finally {
-                IN_TILE_UPDATE.remove();
             }
         }
     };
@@ -1961,8 +2256,14 @@ public final class LauncherDexTaskbarHook {
         LauncherClassResolver.ResolvedClasses resolved = LauncherClassResolver.getCached();
         String drawableCls = (resolved != null && resolved.batteryDrawableClass != null)
                 ? resolved.batteryDrawableClass : "R6.d";
-        String coroutineCls = (resolved != null && resolved.batteryCoroutineClass != null)
-                ? resolved.batteryCoroutineClass : "R6.b";
+        ArrayList<String> coroutineClasses = new ArrayList<String>();
+        if (resolved != null && !resolved.batteryCoroutineClasses.isEmpty()) {
+            coroutineClasses.addAll(resolved.batteryCoroutineClasses);
+        } else if (resolved != null && resolved.batteryCoroutineClass != null) {
+            coroutineClasses.add(resolved.batteryCoroutineClass);
+        } else {
+            coroutineClasses.add("R6.b");
+        }
         try {
             Class<?> type = Class.forName(drawableCls, false, loader);
             int hooked = 0;
@@ -1984,15 +2285,18 @@ public final class LauncherDexTaskbarHook {
         } catch (Throwable error) {
             XposedBridge.log(TAG + ": could not hook battery drawable: " + error);
         }
-        try {
-            Class<?> coroutine = Class.forName(coroutineCls, false, loader);
-            for (Method method : coroutine.getDeclaredMethods()) {
-                if ("invokeSuspend".equals(method.getName())) {
-                    XposedBridge.hookMethod(method, RESIZE_BATTERY_COROUTINE);
+        for (int i = 0; i < coroutineClasses.size(); i++) {
+            String coroutineCls = coroutineClasses.get(i);
+            try {
+                Class<?> coroutine = Class.forName(coroutineCls, false, loader);
+                for (Method method : coroutine.getDeclaredMethods()) {
+                    if ("invokeSuspend".equals(method.getName())) {
+                        XposedBridge.hookMethod(method, RESIZE_BATTERY_COROUTINE);
+                    }
                 }
+            } catch (Throwable error) {
+                XposedBridge.log(TAG + ": could not hook battery coroutine (" + coroutineCls + "): " + error);
             }
-        } catch (Throwable error) {
-            XposedBridge.log(TAG + ": could not hook battery coroutine: " + error);
         }
         try {
             Class<?> meter = Class.forName(
@@ -2014,6 +2318,12 @@ public final class LauncherDexTaskbarHook {
         protected void afterHookedMethod(MethodHookParam param) {
             if (!taskbarModsOn()) {
                 return;
+            }
+            if (param.thisObject instanceof Drawable) {
+                Drawable.Callback cb = ((Drawable) param.thisObject).getCallback();
+                if (cb instanceof View && !isBuiltInView((View) cb)) {
+                    return;
+                }
             }
             widenBatteryDrawable(param.thisObject);
         }
@@ -2060,8 +2370,12 @@ public final class LauncherDexTaskbarHook {
             } catch (NoSuchFieldException ignored) {}
             if (widthField == null || widthField.getType() != int.class
                     || heightField == null || heightField.getType() != int.class) {
-                int iw = ((Integer) type.getMethod("getIntrinsicWidth").invoke(drawable)).intValue();
-                int ih = ((Integer) type.getMethod("getIntrinsicHeight").invoke(drawable)).intValue();
+                int iw = (drawable instanceof Drawable)
+                        ? ((Drawable) drawable).getIntrinsicWidth()
+                        : ((Integer) type.getMethod("getIntrinsicWidth").invoke(drawable)).intValue();
+                int ih = (drawable instanceof Drawable)
+                        ? ((Drawable) drawable).getIntrinsicHeight()
+                        : ((Integer) type.getMethod("getIntrinsicHeight").invoke(drawable)).intValue();
                 if (iw <= 0 || ih <= 0) return;
                 widthField = null;
                 heightField = null;
@@ -2097,9 +2411,13 @@ public final class LauncherDexTaskbarHook {
             }
             widthField.setInt(drawable, wide);
             heightField.setInt(drawable, thick);
-            type.getMethod("setBounds", int.class, int.class, int.class, int.class)
-                    .invoke(drawable, Integer.valueOf(0), Integer.valueOf(0),
-                            Integer.valueOf(wide), Integer.valueOf(thick));
+            if (drawable instanceof Drawable) {
+                ((Drawable) drawable).setBounds(0, 0, wide, thick);
+            } else {
+                type.getMethod("setBounds", int.class, int.class, int.class, int.class)
+                        .invoke(drawable, Integer.valueOf(0), Integer.valueOf(0),
+                                Integer.valueOf(wide), Integer.valueOf(thick));
+            }
         } catch (Throwable ignored) {}
     }
 
@@ -2114,11 +2432,12 @@ public final class LauncherDexTaskbarHook {
     }
 
     private static void scheduleBatterySize(final View view, boolean immediate) {
+        if (view == null) return;
         if (immediate && Looper.myLooper() == Looper.getMainLooper()) {
             applyBatterySize(view);
         }
         try {
-            view.getClass().getMethod("post", Runnable.class).invoke(view, new Runnable() {
+            view.post(new Runnable() {
                 @Override
                 public void run() {
                     applyBatterySize(view);
@@ -2133,19 +2452,17 @@ public final class LauncherDexTaskbarHook {
         }
         try {
             Object image = findFieldByType(meter, "android.widget.ImageView", "c");
-            if (!(image instanceof View)) {
+            if (!(image instanceof ImageView)) {
                 return;
             }
-            View icon = (View) image;
-            Object drawable = icon.getClass().getMethod("getDrawable").invoke(icon);
+            ImageView icon = (ImageView) image;
+            Drawable drawable = icon.getDrawable();
             if (drawable == null) {
                 return;
             }
             widenBatteryDrawable(drawable);
-            int intrinsicWidth = ((Integer) drawable.getClass()
-                    .getMethod("getIntrinsicWidth").invoke(drawable)).intValue();
-            int intrinsicHeight = ((Integer) drawable.getClass()
-                    .getMethod("getIntrinsicHeight").invoke(drawable)).intValue();
+            int intrinsicWidth = drawable.getIntrinsicWidth();
+            int intrinsicHeight = drawable.getIntrinsicHeight();
             if (intrinsicWidth <= 0 || intrinsicHeight <= 0) {
                 return;
             }
@@ -2183,32 +2500,31 @@ public final class LauncherDexTaskbarHook {
         } catch (Throwable ignored) {}
     }
 
-    private static void sizeBox(View view, int width, int height) throws Exception {
+    private static void sizeBox(View view, int width, int height) {
         ViewGroup.LayoutParams params = view.getLayoutParams();
         if (params != null && (params.width != width || params.height != height)) {
             params.width = width;
             params.height = height;
             view.setLayoutParams(params);
         }
-        view.getClass().getMethod("setMinimumWidth", int.class).invoke(view, Integer.valueOf(width));
-        view.getClass().getMethod("setMinimumHeight", int.class).invoke(view, Integer.valueOf(height));
+        view.setMinimumWidth(width);
+        view.setMinimumHeight(height);
     }
 
     private static int attachNamedClicks(Object binding, String[] views, String[] listeners) {
         int attached = 0;
         for (int i = 0; i < views.length; i++) {
-            Object view = field(binding, views[i]);
-            Object listener = field(binding, listeners[i]);
-            if (view == null || listener == null) {
+            Object viewObj = field(binding, views[i]);
+            Object listenerObj = field(binding, listeners[i]);
+            if (!(viewObj instanceof View) || !(listenerObj instanceof View.OnClickListener)) {
                 continue;
             }
+            View view = (View) viewObj;
             try {
-                Object has = view.getClass().getMethod("hasOnClickListeners").invoke(view);
-                if (Boolean.TRUE.equals(has)) {
+                if (view.hasOnClickListeners()) {
                     continue;
                 }
-                Class<?> click = Class.forName("android.view.View$OnClickListener");
-                view.getClass().getMethod("setOnClickListener", click).invoke(view, listener);
+                view.setOnClickListener((View.OnClickListener) listenerObj);
                 attached++;
             } catch (Throwable ignored) {}
         }
@@ -2257,7 +2573,7 @@ public final class LauncherDexTaskbarHook {
     }
 
     private static void startPanelServices(Object manager) {
-        if (panelServicesStarted || !taskbarModsOn() || manager == null) {
+        if (!taskbarModsOn() || manager == null || STARTED_PANEL_MANAGERS.contains(manager)) {
             return;
         }
         int bound = 0;
@@ -2299,6 +2615,7 @@ public final class LauncherDexTaskbarHook {
                         continue;
                     }
                     try {
+                        OPENED_PANELS.add(panel);
                         armPanel(manager, panel, provider);
                         Method start = noArg(panel.getClass(), "m");
                         if (start != null) {
@@ -2317,7 +2634,9 @@ public final class LauncherDexTaskbarHook {
                     }
                 } catch (Throwable ignored) {}
             }
-            panelServicesStarted = bound > 0;
+            if (bound > 0) {
+                STARTED_PANEL_MANAGERS.add(manager);
+            }
         } catch (Throwable ignored) {}
     }
 
@@ -2334,7 +2653,7 @@ public final class LauncherDexTaskbarHook {
     }
 
     private static void watchPanelProvider(final Object manager, final Object provider) {
-        PANEL_PROVIDER_MANAGERS.put(provider, manager);
+        PANEL_PROVIDER_MANAGERS.put(provider, new WeakReference<Object>(manager));
         Class<?> type = provider.getClass();
         synchronized (HOOKED_PROVIDER_GET) {
             if (!HOOKED_PROVIDER_GET.add(type)) {
@@ -2346,11 +2665,13 @@ public final class LauncherDexTaskbarHook {
             XposedBridge.hookMethod(get, new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
-                    Object owner = PANEL_PROVIDER_MANAGERS.get(param.thisObject);
+                    WeakReference<Object> ownerRef = PANEL_PROVIDER_MANAGERS.get(param.thisObject);
+                    Object owner = ownerRef == null ? null : ownerRef.get();
                     Object panel = param.getResult();
                     if (owner == null || panel == null) {
                         return;
                     }
+                    OPENED_PANELS.add(panel);
                     try {
                         armPanel(owner, panel, param.thisObject);
                     } catch (Throwable ignored) {}
@@ -2421,11 +2742,13 @@ public final class LauncherDexTaskbarHook {
 
     private static View findBindingViewByEntry(Object binding, String preferredField, String entrySubstring) {
         Object preferred = field(binding, preferredField);
+        boolean preferredHasNoName = false;
         if (preferred instanceof View) {
             String entry = entryName((View) preferred);
-            if (entry == null || entry.contains(entrySubstring)) {
+            if (entry != null && entry.contains(entrySubstring)) {
                 return (View) preferred;
             }
+            preferredHasNoName = (entry == null);
         }
         Class<?> type = binding.getClass();
         while (type != null && !"androidx.databinding.ViewDataBinding".equals(type.getName())) {
@@ -2445,7 +2768,7 @@ public final class LauncherDexTaskbarHook {
             }
             type = type.getSuperclass();
         }
-        return preferred instanceof View ? (View) preferred : null;
+        return (preferredHasNoName && preferred instanceof View) ? (View) preferred : null;
     }
 
     private static View findBatteryMeterView(Object binding) {
@@ -2463,22 +2786,26 @@ public final class LauncherDexTaskbarHook {
                     if (val instanceof View && val.getClass().getName().endsWith("BatteryMeterView")) {
                         return (View) val;
                     }
-                    if (val != null && val.getClass().getSuperclass() != null
-                            && "androidx.databinding.ViewDataBinding".equals(val.getClass().getSuperclass().getName())) {
-                        for (Field nf : val.getClass().getDeclaredFields()) {
-                            if (Modifier.isStatic(nf.getModifiers())) continue;
-                            nf.setAccessible(true);
-                            Object nv = nf.get(val);
-                            if (nv instanceof View && nv.getClass().getName().endsWith("BatteryMeterView")) {
-                                return (View) nv;
+                    if (val != null && isInstanceOfName(val.getClass(), "androidx.databinding.ViewDataBinding")) {
+                        Class<?> nested = val.getClass();
+                        while (nested != null && !"androidx.databinding.ViewDataBinding".equals(nested.getName())) {
+                            for (Field nf : nested.getDeclaredFields()) {
+                                if (Modifier.isStatic(nf.getModifiers())) continue;
+                                nf.setAccessible(true);
+                                Object nv = nf.get(val);
+                                if (nv instanceof View && nv.getClass().getName().endsWith("BatteryMeterView")) {
+                                    return (View) nv;
+                                }
                             }
+                            nested = nested.getSuperclass();
                         }
                     }
                 } catch (Throwable ignored) {}
             }
             type = type.getSuperclass();
         }
-        return fast instanceof View ? (View) fast : null;
+        return (fast instanceof View && fast.getClass().getName().endsWith("BatteryMeterView"))
+                ? (View) fast : null;
     }
 
     private static Object findPanelMap(Object manager) {
@@ -2666,10 +2993,10 @@ public final class LauncherDexTaskbarHook {
             if (!taskbarModsOn() || param.args == null) {
                 return;
             }
-            if (!Boolean.TRUE.equals(DEX_UI_BUILTIN.get())) {
+            if (DEX_UI_BUILTIN_DEPTH.get()[0] <= 0) {
                 for (int i = 0; i < param.args.length; i++) {
                     Object arg = param.args[i];
-                    if (arg != null && "android.view.Display".equals(arg.getClass().getName())
+                    if (arg instanceof Display
                             && !isBuiltInDisplayObject(arg) && isActiveExternalDisplay(arg)) {
                         return;
                     }
@@ -2714,22 +3041,20 @@ public final class LauncherDexTaskbarHook {
     }
 
     private static void watchStatusIcons(final View area) {
+        if (area == null) return;
+        synchronized (WATCHED_STATUS_AREAS) {
+            if (WATCHED_STATUS_AREAS.containsKey(area)) {
+                return;
+            }
+            WATCHED_STATUS_AREAS.put(area, Boolean.TRUE);
+        }
         try {
-            Object observer = area.getClass().getMethod("getViewTreeObserver").invoke(area);
-            Class<?> listener = Class.forName("android.view.ViewTreeObserver$OnGlobalLayoutListener");
-            Object proxy = Proxy.newProxyInstance(
-                    listener.getClassLoader(),
-                    new Class<?>[] {listener},
-                    new InvocationHandler() {
-                        @Override
-                        public Object invoke(Object proxy, Method method, Object[] args) {
-                            if ("onGlobalLayout".equals(method.getName())) {
-                                growStatusIcons(area, area.getHeight());
-                            }
-                            return null;
-                        }
-                    });
-            observer.getClass().getMethod("addOnGlobalLayoutListener", listener).invoke(observer, proxy);
+            area.getViewTreeObserver().addOnGlobalLayoutListener(new ViewTreeObserver.OnGlobalLayoutListener() {
+                @Override
+                public void onGlobalLayout() {
+                    growStatusIcons(area, area.getHeight());
+                }
+            });
         } catch (Throwable ignored) {}
     }
 
@@ -2739,11 +3064,11 @@ public final class LauncherDexTaskbarHook {
         }
         int dex = dexBarPx(area);
         int bar = windowHeight;
-        if (bar <= 0 || dex <= 0 || bar <= dex + 1) {
+        if (bar <= 0 || dex <= 0) {
             return false;
         }
         ViewGroup.LayoutParams areaParams = area.getLayoutParams();
-        if (areaParams != null && area.getHeight() > 0 && area.getHeight() < bar - 1) {
+        if (areaParams != null && area.getHeight() > 0 && Math.abs(area.getHeight() - bar) > 1) {
             areaParams.height = bar;
             area.setLayoutParams(areaParams);
         }
@@ -2754,6 +3079,9 @@ public final class LauncherDexTaskbarHook {
             }
         }
         float factor = bar / (float) dex;
+        if (Math.abs(factor - 1f) < 0.01f && !ORIGINAL_ICON_SIZES.containsKey(area)) {
+            return false;
+        }
         boolean changed = growIcons((ViewGroup) area, factor, bar);
         if (changed) {
             synchronized (GROWN_ICONS) {
@@ -2773,14 +3101,28 @@ public final class LauncherDexTaskbarHook {
                 continue;
             }
             if (isStatusIcon(child)) {
-                int width = child.getWidth();
-                int height = child.getHeight();
                 ViewGroup.LayoutParams params = child.getLayoutParams();
-                if (params != null && width > 0 && height > 0 && height < bar - 1) {
-                    params.width = Math.max(1, Math.round(width * factor));
-                    params.height = Math.max(1, Math.round(height * factor));
-                    child.setLayoutParams(params);
-                    changed = true;
+                int[] orig;
+                synchronized (ORIGINAL_ICON_SIZES) {
+                    orig = ORIGINAL_ICON_SIZES.get(child);
+                    if (orig == null) {
+                        int w = child.getWidth();
+                        int h = child.getHeight();
+                        if (w > 0 && h > 0) {
+                            orig = new int[] {w, h};
+                            ORIGINAL_ICON_SIZES.put(child, orig);
+                        }
+                    }
+                }
+                if (params != null && orig != null) {
+                    int targetW = Math.max(1, Math.round(orig[0] * factor));
+                    int targetH = Math.max(1, Math.min(bar, Math.round(orig[1] * factor)));
+                    if (params.width != targetW || params.height != targetH) {
+                        params.width = targetW;
+                        params.height = targetH;
+                        child.setLayoutParams(params);
+                        changed = true;
+                    }
                 }
             } else if (child instanceof ViewGroup) {
                 changed |= growIcons((ViewGroup) child, factor, bar);
@@ -2812,6 +3154,7 @@ public final class LauncherDexTaskbarHook {
     }
 
     private static boolean insideStatusCluster(View view) {
+        ViewParent parent = view.getParent();
         Object current = view;
         for (int depth = 0; depth < 6 && current instanceof View; depth++) {
             String type = current.getClass().getName();
@@ -2824,55 +3167,47 @@ public final class LauncherDexTaskbarHook {
                     || "date_and_clock".equals(entry)) {
                 return true;
             }
-            try {
-                current = current.getClass().getMethod("getParent").invoke(current);
-            } catch (Throwable error) {
-                return false;
-            }
+            parent = ((View) current).getParent();
+            current = parent;
         }
         return false;
     }
 
     private static String entryName(View view) {
+        if (view == null) return null;
         try {
-            Object id = view.getClass().getMethod("getId").invoke(view);
-            if (!(id instanceof Integer) || ((Integer) id).intValue() <= 0) {
+            int id = view.getId();
+            if (id <= 0) {
                 return null;
             }
-            Object resources = view.getClass().getMethod("getResources").invoke(view);
-            Object name = resources.getClass()
-                    .getMethod("getResourceEntryName", int.class)
-                    .invoke(resources, id);
-            return name instanceof String ? (String) name : null;
+            return view.getResources().getResourceEntryName(id);
         } catch (Throwable error) {
             return null;
         }
     }
 
     private static int dexBarPx(View view) {
-        if (cachedDexBarPx != 0) {
+        float density = contextDensity(view.getContext());
+        if (cachedDexBarPx != 0 && Math.abs(density - cachedDexBarDensity) < 0.01f) {
             return cachedDexBarPx;
         }
         try {
-            Object resources = view.getClass().getMethod("getResources").invoke(view);
-            Object context = view.getClass().getMethod("getContext").invoke(view);
-            String packageName = (String) context.getClass().getMethod("getPackageName").invoke(context);
-            Object id = resources.getClass()
-                    .getMethod("getIdentifier", String.class, String.class, String.class)
-                    .invoke(resources, "task_bar_height_dex", "dimen", packageName);
-            if (!(id instanceof Integer) || ((Integer) id).intValue() == 0) {
+            Context ctx = view.getContext();
+            int id = getTaskBarHeightDexId(ctx);
+            if (id == 0) {
                 cachedDexBarPx = -1;
+                cachedDexBarDensity = density;
                 return cachedDexBarPx;
             }
-            Object px = resources.getClass()
-                    .getMethod("getDimensionPixelSize", int.class)
-                    .invoke(resources, id);
-            if (px instanceof Integer && ((Integer) px).intValue() > 0) {
-                cachedDexBarPx = ((Integer) px).intValue();
+            int px = view.getResources().getDimensionPixelSize(id);
+            if (px > 0) {
+                cachedDexBarPx = px;
+                cachedDexBarDensity = density;
                 return cachedDexBarPx;
             }
         } catch (Throwable ignored) {}
         cachedDexBarPx = -1;
+        cachedDexBarDensity = density;
         return cachedDexBarPx;
     }
 
@@ -2907,7 +3242,7 @@ public final class LauncherDexTaskbarHook {
             if (isBuiltInDisplayObject(param.args[0]) || displayIdOf(param.args[0]) < 0) {
                 return;
             }
-            if (!Boolean.TRUE.equals(DEX_UI_BUILTIN.get()) && isActiveExternalDisplay(param.args[0])) {
+            if (DEX_UI_BUILTIN_DEPTH.get()[0] <= 0 && isActiveExternalDisplay(param.args[0])) {
                 return;
             }
             int id = displayIdOf(param.args[0]);
@@ -2930,13 +3265,13 @@ public final class LauncherDexTaskbarHook {
                 return;
             }
             int id = ((Integer) param.args[0]).intValue();
-            if (isBuiltInDisplayId(id)) {
+            if (id < 0 || isBuiltInDisplayId(id)) {
                 return;
             }
-            if (!Boolean.TRUE.equals(DEX_UI_BUILTIN.get()) && isActiveExternalDisplayId(id)) {
+            if (DEX_UI_BUILTIN_DEPTH.get()[0] <= 0 && isActiveExternalDisplayId(id)) {
                 return;
             }
-            param.args[0] = Integer.valueOf(0);
+            param.args[0] = Integer.valueOf(Display.DEFAULT_DISPLAY);
         }
     };
 
@@ -3028,11 +3363,11 @@ public final class LauncherDexTaskbarHook {
         Context context = appContext;
         if (context == null) return false;
         try {
-            Object manager = context.getSystemService("display");
+            DisplayManager manager = (DisplayManager) context.getSystemService(Context.DISPLAY_SERVICE);
             if (manager == null) return false;
-            Object displays = manager.getClass().getMethod("getDisplays").invoke(manager);
-            if (displays instanceof Object[]) {
-                for (Object d : (Object[]) displays) {
+            Display[] displays = manager.getDisplays();
+            if (displays != null) {
+                for (Display d : displays) {
                     if (isActiveExternalDisplay(d)) {
                         return true;
                     }
@@ -3045,7 +3380,7 @@ public final class LauncherDexTaskbarHook {
     private static final XC_MethodHook ADD_VIEW = new XC_MethodHook() {
         @Override
         protected void beforeHookedMethod(MethodHookParam param) {
-            if (Boolean.TRUE.equals(IN_RETRY.get()) || !taskbarModsOn() || param.args == null) {
+            if (IN_RETRY_DEPTH.get()[0] > 0 || !taskbarModsOn() || param.args == null) {
                 return;
             }
             Context wmCtx = extractWindowManagerContext(param.thisObject);
@@ -3057,12 +3392,12 @@ public final class LauncherDexTaskbarHook {
             }
             for (int i = 0; i < param.args.length; i++) {
                 Object arg = param.args[i];
-                if (arg != null && "android.view.Display".equals(arg.getClass().getName())
+                if (arg instanceof Display
                         && !isBuiltInDisplayObject(arg) && isActiveExternalDisplay(arg)) {
                     return;
                 }
             }
-            if (!Boolean.TRUE.equals(DEX_UI_BUILTIN.get())) {
+            if (DEX_UI_BUILTIN_DEPTH.get()[0] <= 0) {
                 if (param.args.length > 0 && param.args[0] instanceof View) {
                     View v = (View) param.args[0];
                     if (!isBuiltInView(v)) {
@@ -3079,7 +3414,7 @@ public final class LauncherDexTaskbarHook {
                 if (arg == null) {
                     continue;
                 }
-                if ("android.view.Display".equals(arg.getClass().getName())) {
+                if (arg instanceof Display) {
                     if (!isBuiltInDisplayObject(arg)) {
                         Object replacement = builtInDisplayObject();
                         if (replacement != null) {
@@ -3096,7 +3431,7 @@ public final class LauncherDexTaskbarHook {
         @Override
         protected void afterHookedMethod(MethodHookParam param) {
             Throwable error = param.getThrowable();
-            if (!Boolean.TRUE.equals(IN_RETRY.get()) && taskbarModsOn() && error == null
+            if (IN_RETRY_DEPTH.get()[0] <= 0 && taskbarModsOn() && error == null
                     && param.args != null && param.args.length > 1
                     && param.args[0] instanceof View
                     && param.args[1] instanceof ViewGroup.LayoutParams) {
@@ -3108,7 +3443,24 @@ public final class LauncherDexTaskbarHook {
                             + " height " + params.height);
                 }
             }
-            if (Boolean.TRUE.equals(IN_RETRY.get()) || !taskbarModsOn() || error == null) {
+            if (IN_RETRY_DEPTH.get()[0] > 0 || !taskbarModsOn() || error == null) {
+                return;
+            }
+            // Only retry on WindowManagerImpl (not WindowManagerGlobal) so a single failure isn't retried twice,
+            // and never hijack external display windows onto the built-in display.
+            if (!"android.view.WindowManagerImpl".equals(param.thisObject.getClass().getName())) {
+                return;
+            }
+            Context wmCtx = extractWindowManagerContext(param.thisObject);
+            if (wmCtx != null && !isBuiltInDisplay(wmCtx)) {
+                return;
+            }
+            if (param.args == null || param.args.length < 2
+                    || !(param.args[0] instanceof View)
+                    || !(param.args[1] instanceof ViewGroup.LayoutParams)) {
+                return;
+            }
+            if (!isBuiltInView((View) param.args[0]) && DEX_UI_BUILTIN_DEPTH.get()[0] <= 0) {
                 return;
             }
             if (!loggedAddFailure) {
@@ -3119,37 +3471,25 @@ public final class LauncherDexTaskbarHook {
                     && error.getClass().getName().indexOf("InvalidDisplay") < 0) {
                 return;
             }
-            if (param.args == null || param.args.length < 2) {
-                return;
-            }
             Context context = appContext;
             if (context == null) {
                 return;
             }
-            IN_RETRY.set(Boolean.TRUE);
+            IN_RETRY_DEPTH.get()[0]++;
             try {
-                Object window = context.getSystemService("window");
-                if (window == null) {
-                    return;
-                }
-                Method add = null;
-                for (Method method : window.getClass().getMethods()) {
-                    if ("addView".equals(method.getName()) && method.getParameterTypes().length == 2) {
-                        add = method;
-                        break;
-                    }
-                }
-                if (add == null) {
+                WindowManager wm = (WindowManager) context.getSystemService(Context.WINDOW_SERVICE);
+                if (wm == null) {
                     return;
                 }
                 forceOverlayType(param.args[1]);
-                add.invoke(window, param.args[0], param.args[1]);
+                wm.addView((View) param.args[0], (ViewGroup.LayoutParams) param.args[1]);
                 param.setThrowable(null);
                 XposedBridge.log(TAG + ": floating window attached to built-in display");
             } catch (Throwable retryError) {
                 XposedBridge.log(TAG + ": floating window retry failed: " + retryError);
             } finally {
-                IN_RETRY.remove();
+                int[] d = IN_RETRY_DEPTH.get();
+                if (d[0] > 0) d[0]--;
             }
         }
     };
@@ -3204,24 +3544,21 @@ public final class LauncherDexTaskbarHook {
             return false;
         }
         try {
-            Object manager = context.getSystemService("display");
+            DisplayManager manager = (DisplayManager) context.getSystemService(Context.DISPLAY_SERVICE);
             if (manager == null) {
                 return false;
             }
-            Method m = displayManagerGetDisplayMethod;
-            if (m == null) {
-                m = manager.getClass().getMethod("getDisplay", int.class);
-                displayManagerGetDisplayMethod = m;
-            }
-            Object display = m.invoke(manager, Integer.valueOf(id));
-            return (display instanceof Display) && ((Display) display).isValid()
-                    && !isBuiltInDisplayObject(display);
+            Display display = manager.getDisplay(id);
+            return display != null && display.isValid() && !isBuiltInDisplayObject(display);
         } catch (Throwable ignored) {
             return false;
         }
     }
 
     private static int displayIdOf(Object display) {
+        if (display instanceof Display) {
+            return ((Display) display).getDisplayId();
+        }
         try {
             Object id = display.getClass().getMethod("getDisplayId").invoke(display);
             if (id instanceof Integer) {
@@ -3237,18 +3574,17 @@ public final class LauncherDexTaskbarHook {
             return null;
         }
         try {
-            Object manager = context.getSystemService("display");
+            DisplayManager manager = (DisplayManager) context.getSystemService(Context.DISPLAY_SERVICE);
             if (manager == null) {
                 return null;
             }
-            Method getDisplay = manager.getClass().getMethod("getDisplay", int.class);
-            Object display = getDisplay.invoke(manager, Integer.valueOf(0));
+            Display display = manager.getDisplay(Display.DEFAULT_DISPLAY);
             if (display != null) {
                 return display;
             }
-            Object displays = manager.getClass().getMethod("getDisplays").invoke(manager);
-            if (displays instanceof Object[]) {
-                for (Object d : (Object[]) displays) {
+            Display[] displays = manager.getDisplays();
+            if (displays != null) {
+                for (Display d : displays) {
                     if (isBuiltInDisplayObject(d)) {
                         return d;
                     }
@@ -3261,18 +3597,8 @@ public final class LauncherDexTaskbarHook {
     }
 
     private static void restartForScale() {
-        if (restartPosted) {
-            return;
-        }
-        restartPosted = true;
-        XposedBridge.log(TAG + ": restarting One UI Home so the taskbar scale is applied");
-        new Handler(Looper.getMainLooper()).post(new Runnable() {
-            @Override
-            public void run() {
-                Process.killProcess(Process.myPid());
-                System.exit(0);
-            }
-        });
+        MAIN_HANDLER.removeCallbacks(SCALE_RESTART_RUNNABLE);
+        MAIN_HANDLER.postDelayed(SCALE_RESTART_RUNNABLE, 600L);
     }
 
     private static void restartLauncher() {
@@ -3283,9 +3609,9 @@ public final class LauncherDexTaskbarHook {
         if (context != null) {
             try {
                 SharedPreferences prefs = context.getSharedPreferences(PREF, Context.MODE_PRIVATE);
-                long now = System.currentTimeMillis();
+                long now = SystemClock.elapsedRealtime();
                 long last = prefs.getLong(PREF_RESTART, 0L);
-                if (now - last < RESTART_COOLDOWN_MS) {
+                if (last > 0L && now >= last && now - last < RESTART_COOLDOWN_MS) {
                     return;
                 }
                 prefs.edit().putLong(PREF_RESTART, now).apply();
@@ -3293,7 +3619,7 @@ public final class LauncherDexTaskbarHook {
         }
         restartPosted = true;
         XposedBridge.log(TAG + ": restarting One UI Home so the taskbar is created again");
-        new Handler(Looper.getMainLooper()).post(new Runnable() {
+        MAIN_HANDLER.post(new Runnable() {
             @Override
             public void run() {
                 Process.killProcess(Process.myPid());
