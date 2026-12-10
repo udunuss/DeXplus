@@ -67,7 +67,8 @@ Applies across all displays:
 - **Taskbar & Panels:**
   - **Enable Desktop Taskbar.** Shows the desktop taskbar with running apps, live notification count badge, quick settings, calendar, and audio controls on the built-in display.
   - **Use Standard Notification & Quick Settings Shade.** Opens the full pull-down system shade instead of compact popups.
-  - **Show Search Button on Taskbar.** Shows or hides the Finder search button in the built-in taskbar status area live.
+  - **Enable Custom Taskbar Layout.** Off by default. Replaces Samsung's fixed navigation bar with modular 4-zone customization (**Left Edge**, **Main Bar**, **Right (Before Status)**, **Far Right (After Status)**), Center or Left Edge alignment, per-item visibility toggles, drag-and-drop ordering across zones, and an optional iconless **Show Desktop** strip with adjustable thickness (`6–36 dp`). Turning it off restores Samsung's real navigation bar and stock taskbar placement immediately while preserving your saved layout.
+  - **Enable Custom App Drawer (Start Menu).** Off by default. Replaces Samsung's app drawer (taskbar button and `Super`/Windows key) with a desktop-style **Start Menu Popup** or **Desktop Full Panel** featuring live search, Pinned/All Apps tabs, A–Z / Recent sorting, configurable columns and icon size, right-click actions (**Pin to Start**, **Add to Desktop**, **App Info**, **Uninstall**), quick utility shortcuts, and a footer **Power** menu (**Lock Screen**, **Power Menu**, **Restart**, **Power Off**, plus enabled **Advanced Power Menu** actions).
   - **Taskbar Icon & Text Scale.** 70%–140% (Default 100%, with **Reset**).
   - **Taskbar Height.** 75%–135% (Default 100%, with **Reset**).
 - **Desktop:**
@@ -85,7 +86,8 @@ Applies across all displays:
 Applies strictly to connected monitors and simulated secondary displays without leaking onto the built-in display:
 
 - **External Taskbar:**
-  - **Show Search Button on External Taskbar.** Independent Finder button toggle.
+  - **Enable Custom Taskbar Layout.** Independent per-display 4-zone taskbar customization, drag-and-drop item placement, Main Bar alignment, and Show Desktop strip (off by default).
+  - **Enable Custom App Drawer (Start Menu).** Independent Start Menu / Desktop Full Panel toggle for external displays (off by default).
   - **External Taskbar Icon & Text Scale.** 70%–140% (Default 100%, with **Reset**).
   - **External Taskbar Height.** 75%–135% (Default 100%, with **Reset**).
 - **External Desktop:**
@@ -158,7 +160,13 @@ On Termux, if `d8` is not installed, set `R8_JAR` to an `r8.jar` path; `build.sh
 
 ## Version
 
-`1.3.4-dex` (`versionCode` 10304)
+`1.4.0-dex` (`versionCode` 10400)
+
+### Highlights in `1.4.0-dex`
+
+- **Modular 4-Zone Drag-and-Drop Taskbar Customization (Internal & External DeX):** Added a per-display **Enable Custom Taskbar Layout** toggle (off by default) that replaces Samsung's rigid navigation bar with customizable Back, Home/Show Desktop, Recents, App Drawer, Finder, and Pinned & Running Apps placement across 4 zones (**Left Edge**, **Main Bar**, **Right (Before Status)**, **Far Right (After Status)**), Center or Left Edge alignment, and an optional iconless Windows-style **Show Desktop** strip (`6–36 dp`). Drag items across zones or up/down to reorder live in Settings, or toggle the feature off at any time to restore Samsung's real navigation bar and stock taskbar placement without losing your saved layout.
+- **Native-Crisp Custom Navigation Icons:** Clones Samsung's 2-layer `LayerDrawable` with native light/dark alpha crossfade (`NavigationBarButtonsLayout.d(float)`) and native `ScaleType.CENTER` sizing so custom Back, Home, and Recents buttons match Samsung's stock appearance cleanly across light and dark wallpapers.
+- **Custom Desktop App Drawer / Start Menu with Power Options:** Added a per-display **Enable Custom App Drawer** toggle (off by default) that replaces Samsung's app drawer (via taskbar button or `Super`/Windows key) with either a **Start Menu Popup** seated directly above the taskbar or a **Desktop Full Panel**, complete with instant search, Pinned/All Apps tabs, A–Z / Recent sorting, configurable columns and icon scaling, right-click actions (**Open**, **Pin to Start**, **Add to Desktop**, **App Info**, **Uninstall**), quick footer shortcuts (**Files**, **Settings**, **DeX+**), and a **Power** menu (**Lock Screen**, **Power Menu**, **Restart**, **Power Off** with inline 2-tap confirmation, plus enabled **Advanced Power Menu** actions).
 
 ### Highlights in `1.3.4-dex`
 

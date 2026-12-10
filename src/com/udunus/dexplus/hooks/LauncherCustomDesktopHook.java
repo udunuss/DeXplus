@@ -7020,6 +7020,31 @@ public final class LauncherCustomDesktopHook {
         return addShortcutToDesktopWithKey(context, componentKey, optionalLabel, optionalIcon, null);
     }
 
+    static boolean addAppToDesktop(
+            Context displayContext,
+            ComponentName cn,
+            String label,
+            Drawable icon) {
+        if (displayContext == null || cn == null) {
+            return false;
+        }
+        try {
+            String flat = cn.flattenToString();
+            String safeLabel = !TextUtils.isEmpty(label) ? label : cn.getPackageName();
+            boolean[] addedOut = new boolean[1];
+            addShortcutToDesktopWithKey(displayContext, flat, safeLabel, icon, addedOut);
+            boolean added = addedOut[0];
+            syncDesktopVisibilityOnMainThread(true);
+            showToastOnMain(displayContext, added
+                    ? "Added \"" + safeLabel + "\" to desktop"
+                    : "\"" + safeLabel + "\" is already on desktop");
+            return added;
+        } catch (Throwable t) {
+            XposedBridge.log(ModConfig.TAG + ": addAppToDesktop error: " + t);
+            return false;
+        }
+    }
+
     private static boolean addShortcutToDesktop(Context context, String storageKey) {
         if (isFileBasedDesktop(context)) {
             boolean[] added = new boolean[1];

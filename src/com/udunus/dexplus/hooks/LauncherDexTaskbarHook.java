@@ -32,6 +32,7 @@ import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.RelativeLayout;
 import android.widget.TextView;
 
 import com.udunus.dexplus.util.ModConfig;
@@ -48,6 +49,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
@@ -253,7 +255,22 @@ public final class LauncherDexTaskbarHook {
     private static volatile boolean taskbarEnabled = true;
     private static volatile boolean hideStatusBar = true;
     private static volatile boolean showFinderBtn = true;
+    private static volatile boolean taskbarCustomLayoutEnabled = false;
+    private static volatile int taskbarAlignment = ModConfig.DEFAULT_TASKBAR_ALIGNMENT;
+    private static volatile String taskbarLayoutSpec = ModConfig.DEFAULT_TASKBAR_LAYOUT_SPEC;
+    private static volatile int taskbarHomeStyle = ModConfig.DEFAULT_TASKBAR_HOME_STYLE;
+    private static volatile int taskbarHomeSliverDp = ModConfig.DEFAULT_TASKBAR_HOME_SLIVER_DP;
+    private static volatile boolean customAppDrawer = false;
+    private static volatile int appDrawerStyle = 0; // 0 = Start Menu Popup, 1 = Desktop Full Panel
+    private static volatile int appDrawerColumns = 5;
+    private static volatile int appDrawerIconScale = 100;
     private static volatile boolean externalShowFinderBtn = true;
+    private static volatile boolean externalTaskbarCustomLayoutEnabled = false;
+    private static volatile int externalTaskbarAlignment = ModConfig.DEFAULT_TASKBAR_ALIGNMENT;
+    private static volatile String externalTaskbarLayoutSpec = ModConfig.DEFAULT_TASKBAR_LAYOUT_SPEC;
+    private static volatile int externalTaskbarHomeStyle = ModConfig.DEFAULT_TASKBAR_HOME_STYLE;
+    private static volatile int externalTaskbarHomeSliverDp = ModConfig.DEFAULT_TASKBAR_HOME_SLIVER_DP;
+    private static volatile boolean externalCustomAppDrawer = false;
     private static volatile int externalDpiScale = ModConfig.DPI_SCALE_DEFAULT;
     private static volatile boolean externalDpiInitialized = false;
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
@@ -278,10 +295,7 @@ public final class LauncherDexTaskbarHook {
             new SparseArray<WeakReference<Object>>();
     private static volatile WeakReference<Object> defaultHomeUiComponent;
     private static volatile int cachedTaskBarHeightResId = -1;
-    private static final Map<View, Integer> BUILTIN_FINDER_VIEWS =
-            Collections.synchronizedMap(new WeakHashMap<View, Integer>());
-    private static final Map<View, Integer> EXTERNAL_FINDER_VIEWS =
-            Collections.synchronizedMap(new WeakHashMap<View, Integer>());
+    private static volatile boolean loggedAppDrawerHook;
     private static String appliedInternalSig;
     private static String appliedExternalSig;
     private static volatile long startedAt;
@@ -482,7 +496,7 @@ public final class LauncherDexTaskbarHook {
         return builtIn;
     }
 
-    private static boolean isBuiltInDisplayId(int id) {
+    static boolean isBuiltInDisplayId(int id) {
         if (id == Display.DEFAULT_DISPLAY) {
             return true;
         }
@@ -532,6 +546,7 @@ public final class LauncherDexTaskbarHook {
                             synchronized (HOME_UI_COMPONENTS) {
                                 HOME_UI_COMPONENTS.remove(displayId);
                             }
+                            LauncherStartMenuOverlay.dismissForDisplay(displayId);
                         }
 
                         @Override
@@ -564,6 +579,7 @@ public final class LauncherDexTaskbarHook {
         hookHomeGestures(loader);
         hookDisplays();
         hookPanelClicks(loader);
+        hookAppDrawerClick(loader);
         watchInternalDex(loader);
         XposedHelpers.findAndHookMethod(
                 Application.class,
@@ -937,6 +953,7 @@ public final class LauncherDexTaskbarHook {
         XposedBridge.log(TAG + ": in-device DeX is " + (on ? "on" : "off"));
         persist(on);
         applyStatusBar();
+        applyAllTaskbarLayouts();
         Runnable listener = dexStateListener;
         if (listener != null) {
             try {
@@ -1144,7 +1161,22 @@ public final class LauncherDexTaskbarHook {
         boolean forceDex = ModConfig.getBoolean(context, ModConfig.KEY_FORCE_INTERNAL_DEX, false);
         boolean status = ModConfig.getBoolean(context, ModConfig.KEY_HIDE_STATUS_BAR, true);
         boolean finder = ModConfig.getBoolean(context, ModConfig.KEY_SHOW_DEX_FINDER_BTN, true);
+        boolean customLayout = ModConfig.getBoolean(context, ModConfig.KEY_TASKBAR_CUSTOM_LAYOUT_ENABLED, false);
+        int align = clamp(ModConfig.getInt(context, ModConfig.KEY_TASKBAR_ALIGNMENT, ModConfig.DEFAULT_TASKBAR_ALIGNMENT), 0, 1);
+        String layoutSpec = ModConfig.getString(context, ModConfig.KEY_TASKBAR_LAYOUT_SPEC, ModConfig.DEFAULT_TASKBAR_LAYOUT_SPEC);
+        int homeStyle = clamp(ModConfig.getInt(context, ModConfig.KEY_TASKBAR_HOME_STYLE, ModConfig.DEFAULT_TASKBAR_HOME_STYLE), 0, 1);
+        int homeSliverDp = clamp(ModConfig.getInt(context, ModConfig.KEY_TASKBAR_HOME_SLIVER_DP, ModConfig.DEFAULT_TASKBAR_HOME_SLIVER_DP), 6, 36);
+        boolean customDrawer = ModConfig.getBoolean(context, ModConfig.KEY_CUSTOM_APP_DRAWER, false);
+        int drawerStyle = clamp(ModConfig.getInt(context, ModConfig.KEY_APP_DRAWER_STYLE, 0), 0, 1);
+        int drawerCols = clamp(ModConfig.getInt(context, ModConfig.KEY_APP_DRAWER_COLUMNS, 5), 4, 8);
+        int drawerIconScale = clamp(ModConfig.getInt(context, ModConfig.KEY_APP_DRAWER_ICON_SCALE, 100), 70, 130);
         boolean extFinder = ModConfig.getBoolean(context, ModConfig.KEY_EXTERNAL_SHOW_FINDER_BTN, true);
+        boolean extCustomLayout = ModConfig.getBoolean(context, ModConfig.KEY_EXTERNAL_TASKBAR_CUSTOM_LAYOUT_ENABLED, false);
+        int extAlign = clamp(ModConfig.getInt(context, ModConfig.KEY_EXTERNAL_TASKBAR_ALIGNMENT, ModConfig.DEFAULT_TASKBAR_ALIGNMENT), 0, 1);
+        String extLayoutSpec = ModConfig.getString(context, ModConfig.KEY_EXTERNAL_TASKBAR_LAYOUT_SPEC, ModConfig.DEFAULT_TASKBAR_LAYOUT_SPEC);
+        int extHomeStyle = clamp(ModConfig.getInt(context, ModConfig.KEY_EXTERNAL_TASKBAR_HOME_STYLE, ModConfig.DEFAULT_TASKBAR_HOME_STYLE), 0, 1);
+        int extHomeSliverDp = clamp(ModConfig.getInt(context, ModConfig.KEY_EXTERNAL_TASKBAR_HOME_SLIVER_DP, ModConfig.DEFAULT_TASKBAR_HOME_SLIVER_DP), 6, 36);
+        boolean extCustomDrawer = ModConfig.getBoolean(context, ModConfig.KEY_EXTERNAL_CUSTOM_APP_DRAWER, false);
         int extDpi = ModConfig.getInt(context, ModConfig.KEY_EXTERNAL_DEX_DPI_SCALE, ModConfig.DPI_SCALE_DEFAULT);
         int panelMode = ModConfig.getInt(context, ModConfig.KEY_STATUS_PANEL_MODE, 0);
 
@@ -1168,7 +1200,22 @@ public final class LauncherDexTaskbarHook {
             forceInternalDex = forceDex;
             hideStatusBar = status;
             showFinderBtn = finder;
+            taskbarCustomLayoutEnabled = customLayout;
+            taskbarAlignment = align;
+            taskbarLayoutSpec = layoutSpec;
+            taskbarHomeStyle = homeStyle;
+            taskbarHomeSliverDp = homeSliverDp;
+            customAppDrawer = customDrawer;
+            appDrawerStyle = drawerStyle;
+            appDrawerColumns = drawerCols;
+            appDrawerIconScale = drawerIconScale;
             externalShowFinderBtn = extFinder;
+            externalTaskbarCustomLayoutEnabled = extCustomLayout;
+            externalTaskbarAlignment = extAlign;
+            externalTaskbarLayoutSpec = extLayoutSpec;
+            externalTaskbarHomeStyle = extHomeStyle;
+            externalTaskbarHomeSliverDp = extHomeSliverDp;
+            externalCustomAppDrawer = extCustomDrawer;
             statusPanelMode = panelMode;
             internalChanged = appliedInternalSig != null && !appliedInternalSig.equals(internalSig);
             externalChanged = appliedExternalSig != null && !appliedExternalSig.equals(externalSig);
@@ -1180,7 +1227,8 @@ public final class LauncherDexTaskbarHook {
         }
         XposedBridge.log(TAG + ": settings " + internalSig + " | ext=" + externalSig);
         applyStatusBar();
-        updateFinderButtonVisibility();
+        LauncherTaskbarLayoutController.applyAll();
+        LauncherStartMenuOverlay.onConfigChanged();
         boolean needScaleRestart = (internalChanged && (dexOn() || taskbarSeen))
                 || (externalChanged && hasActiveExternalDisplay());
         if (needScaleRestart) {
@@ -1191,61 +1239,251 @@ public final class LauncherDexTaskbarHook {
         }
     }
 
-    private static void trackFinderView(View fv, boolean builtIn) {
-        if (fv == null) {
-            return;
-        }
-        Map<View, Integer> map = builtIn ? BUILTIN_FINDER_VIEWS : EXTERNAL_FINDER_VIEWS;
-        synchronized (map) {
-            if (!map.containsKey(fv)) {
-                map.put(fv, Integer.valueOf(fv.getVisibility()));
-            }
-        }
-        boolean hide = builtIn ? (taskbarModsOn() && !showFinderBtn) : (modsEnabled && !externalShowFinderBtn);
-        if (hide) {
-            fv.setVisibility(View.GONE);
-        } else {
-            Integer orig = map.get(fv);
-            if (orig != null && fv.getVisibility() == View.GONE) {
-                fv.setVisibility(orig.intValue());
-            }
-        }
+    static boolean isBuiltInViewPublic(View view) {
+        return isBuiltInView(view);
     }
 
-    private static void updateFinderButtonVisibility() {
-        applyFinderVisibilityMap(BUILTIN_FINDER_VIEWS, taskbarModsOn() && !showFinderBtn);
-        applyFinderVisibilityMap(EXTERNAL_FINDER_VIEWS, modsEnabled && !externalShowFinderBtn);
+    static boolean isTaskbarBaseModsActiveForDisplay(boolean builtIn) {
+        return builtIn ? taskbarModsOn() : modsEnabled;
     }
 
-    private static void applyFinderVisibilityMap(Map<View, Integer> map, final boolean hide) {
-        final ArrayList<View> views = new ArrayList<View>();
-        final ArrayList<Integer> originals = new ArrayList<Integer>();
-        synchronized (map) {
-            for (Map.Entry<View, Integer> entry : map.entrySet()) {
-                if (entry.getKey() != null) {
-                    views.add(entry.getKey());
-                    originals.add(entry.getValue());
+    static boolean isTaskbarLayoutActiveForDisplay(boolean builtIn) {
+        return builtIn
+                ? (taskbarModsOn() && taskbarCustomLayoutEnabled)
+                : (modsEnabled && externalTaskbarCustomLayoutEnabled);
+    }
+
+    static int getTaskbarAlignmentSetting(boolean builtIn) {
+        return builtIn ? taskbarAlignment : externalTaskbarAlignment;
+    }
+
+    static int getTaskbarHomeStyleSetting(boolean builtIn) {
+        return builtIn ? taskbarHomeStyle : externalTaskbarHomeStyle;
+    }
+
+    static int getTaskbarHomeSliverDpSetting(boolean builtIn) {
+        return builtIn ? taskbarHomeSliverDp : externalTaskbarHomeSliverDp;
+    }
+
+    static String getTaskbarLayoutSpecSetting(boolean builtIn) {
+        return builtIn ? taskbarLayoutSpec : externalTaskbarLayoutSpec;
+    }
+
+    static boolean getLegacyShowFinderSetting(boolean builtIn) {
+        return builtIn ? showFinderBtn : externalShowFinderBtn;
+    }
+
+    static float getTaskbarIconScaleFactor(boolean builtIn) {
+        return builtIn ? scaleFactor : externalScaleFactor;
+    }
+
+    static void dismissSystemDialogsAndPanelsPublic(Context ctx) {
+        dismissSystemDialogsAndPanels(ctx);
+    }
+
+    static boolean isCustomAppDrawerEnabledForDisplay(int displayId) {
+        if (isBuiltInDisplayId(displayId)) {
+            return taskbarModsOn() && customAppDrawer;
+        }
+        return modsEnabled && externalCustomAppDrawer;
+    }
+
+    static int getTaskbarAlignmentForDisplay(int displayId) {
+        if (isBuiltInDisplayId(displayId)) {
+            return (taskbarModsOn() && taskbarCustomLayoutEnabled) ? taskbarAlignment : 0;
+        }
+        return (modsEnabled && externalTaskbarCustomLayoutEnabled) ? externalTaskbarAlignment : 0;
+    }
+
+    static int getAppDrawerStyle() {
+        return appDrawerStyle;
+    }
+
+    static int getAppDrawerColumns() {
+        return appDrawerColumns;
+    }
+
+    static int getAppDrawerIconScale() {
+        return appDrawerIconScale;
+    }
+
+    static Context getAppContext() {
+        return appContext;
+    }
+
+    static Context getDisplayContextForId(int displayId) {
+        Context base = appContext;
+        if (base == null) {
+            return null;
+        }
+        if (displayId <= Display.DEFAULT_DISPLAY) {
+            return base;
+        }
+        try {
+            DisplayManager dm = (DisplayManager) base.getSystemService(Context.DISPLAY_SERVICE);
+            if (dm != null) {
+                Display d = dm.getDisplay(displayId);
+                if (d != null && d.isValid()) {
+                    return base.createDisplayContext(d);
                 }
             }
-        }
-        for (int i = 0; i < views.size(); i++) {
-            final View fv = views.get(i);
-            final int origVis = originals.get(i) != null ? originals.get(i).intValue() : View.VISIBLE;
+        } catch (Throwable ignored) {}
+        return base;
+    }
+
+    static View getTrackedAllAppsAnchor(int displayId) {
+        return LauncherTaskbarLayoutController.getTrackedAllAppsAnchor(displayId);
+    }
+
+    private static void applyAllTaskbarLayouts() {
+        LauncherTaskbarLayoutController.applyAll();
+    }
+
+    private static void captureFromTaskbarBinding(Object binding) {
+        LauncherTaskbarLayoutController.captureFromTaskbarBinding(binding);
+    }
+
+    private static void refreshTaskbarLayoutFromBinding(Object statusBinding) {
+        LauncherTaskbarLayoutController.refreshFromStatusBinding(statusBinding);
+    }
+
+    private static void hookAppDrawerClick(ClassLoader loader) {
+        try {
+            Class<?> vmCls = Class.forName(
+                    "com.honeyspace.ui.honeypots.taskbar.viewmodel.TaskbarViewModel", false, loader);
+            Method target = null;
             try {
-                fv.post(new Runnable() {
+                target = vmCls.getDeclaredMethod("f", View.class);
+            } catch (NoSuchMethodException ignored) {}
+            if (target == null) {
+                for (Method m : vmCls.getDeclaredMethods()) {
+                    Class<?>[] params = m.getParameterTypes();
+                    if (params.length == 1 && params[0] == View.class && m.getReturnType() == void.class) {
+                        target = m;
+                        break;
+                    }
+                }
+            }
+            if (target != null) {
+                XposedBridge.hookMethod(target, new XC_MethodHook() {
                     @Override
-                    public void run() {
-                        try {
-                            if (hide) {
-                                fv.setVisibility(View.GONE);
-                            } else if (fv.getVisibility() == View.GONE) {
-                                fv.setVisibility(origVis);
-                            }
-                        } catch (Throwable ignored) {}
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        View anchor = (param.args != null && param.args.length > 0 && param.args[0] instanceof View)
+                                ? (View) param.args[0] : null;
+                        int displayId = resolveTaskbarVmDisplayId(param.thisObject, anchor);
+                        if (!isCustomAppDrawerEnabledForDisplay(displayId)) {
+                            return;
+                        }
+                        Context displayCtx = (anchor != null && anchor.getContext() != null)
+                                ? anchor.getContext() : getDisplayContextForId(displayId);
+                        if (displayCtx == null) {
+                            return;
+                        }
+                        dismissSystemDialogsAndPanels(displayCtx);
+                        LauncherStartMenuOverlay.toggle(displayCtx, displayId, anchor);
+                        param.setResult(null);
                     }
                 });
-            } catch (Throwable ignored) {}
+                if (!loggedAppDrawerHook) {
+                    loggedAppDrawerHook = true;
+                    XposedBridge.log(TAG + ": custom app drawer click hooked (TaskbarViewModel." + target.getName() + ")");
+                }
+            }
+        } catch (Throwable error) {
+            XposedBridge.log(TAG + ": could not hook app drawer click: " + error);
         }
+        // Mirror Samsung's live light/dark taskbar wallpaper intensity to custom nav buttons & Show Desktop sliver.
+        try {
+            Class<?> navLayoutCls = Class.forName(
+                    "com.honeyspace.ui.honeypots.taskbar.presentation.NavigationBarButtonsLayout",
+                    false, loader);
+            Method darkMethod = null;
+            try {
+                darkMethod = navLayoutCls.getDeclaredMethod("d", float.class);
+            } catch (NoSuchMethodException ignored) {}
+            if (darkMethod == null) {
+                for (Method m : navLayoutCls.getDeclaredMethods()) {
+                    Class<?>[] params = m.getParameterTypes();
+                    if (params.length == 1 && params[0] == float.class && m.getReturnType() == void.class
+                            && !"setLastDarkIntensity".equals(m.getName())) {
+                        darkMethod = m;
+                        break;
+                    }
+                }
+            }
+            if (darkMethod != null) {
+                XposedBridge.hookMethod(darkMethod, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        if (param.thisObject instanceof View && param.args != null && param.args.length > 0
+                                && param.args[0] instanceof Float) {
+                            LauncherTaskbarLayoutController.onDarkIntensityChanged(
+                                    (View) param.thisObject, ((Float) param.args[0]).floatValue());
+                        }
+                    }
+                });
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static int resolveTaskbarVmDisplayId(Object vm, View anchor) {
+        if (anchor != null) {
+            Display d = anchor.getDisplay();
+            if (d != null) {
+                return d.getDisplayId();
+            }
+            if (anchor.getContext() != null) {
+                return getContextDisplayId(anchor.getContext());
+            }
+        }
+        if (vm != null) {
+            try {
+                Object spaceInfo = field(vm, "k");
+                if (spaceInfo != null) {
+                    Object id = spaceInfo.getClass().getMethod("getDisplayId").invoke(spaceInfo);
+                    if (id instanceof Integer) {
+                        return ((Integer) id).intValue();
+                    }
+                }
+            } catch (Throwable ignored) {}
+            Object ctx = field(vm, "c");
+            if (ctx instanceof Context) {
+                return getContextDisplayId((Context) ctx);
+            }
+        }
+        return Display.DEFAULT_DISPLAY;
+    }
+
+    private static void dismissSystemDialogsAndPanels(Context ctx) {
+        try {
+            closeOpenDexPanels(null);
+        } catch (Throwable ignored) {}
+        if (ctx == null) {
+            return;
+        }
+        try {
+            Intent close = new Intent(Intent.ACTION_CLOSE_SYSTEM_DIALOGS);
+            close.putExtra("sendFrom", "taskbarAppsPressed");
+            ctx.sendBroadcast(close);
+        } catch (Throwable ignored) {}
+        try {
+            Object sb = ctx.getSystemService("sem_statusbar");
+            if (sb != null) {
+                sb.getClass().getMethod("collapsePanels").invoke(sb);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static boolean openCustomAppDrawerForDisplay(int displayId) {
+        View anchor = getTrackedAllAppsAnchor(displayId);
+        Context displayCtx = (anchor != null && anchor.getContext() != null)
+                ? anchor.getContext() : getDisplayContextForId(displayId);
+        if (displayCtx == null) {
+            return false;
+        }
+        dismissSystemDialogsAndPanels(displayCtx);
+        LauncherStartMenuOverlay.toggle(displayCtx, displayId, anchor);
+        return true;
     }
 
     private static int clamp(int value, int min, int max) {
@@ -1550,7 +1788,7 @@ public final class LauncherDexTaskbarHook {
     private static final XC_MethodHook SUPER_KEY = new XC_MethodHook() {
         @Override
         protected void beforeHookedMethod(MethodHookParam param) {
-            if (!taskbarModsOn() || param.args == null || param.args[0] == null) {
+            if (!modsEnabled || param.args == null || param.args[0] == null) {
                 return;
             }
             try {
@@ -1565,13 +1803,25 @@ public final class LauncherDexTaskbarHook {
                     if (dispObj instanceof Integer) {
                         int d = ((Integer) dispObj).intValue();
                         if (d >= 0) {
-                            if (!isBuiltInDisplayId(d)) {
-                                return;
-                            }
                             targetDispId = d;
                         }
                     }
                 } catch (Throwable ignored) {}
+                if (!isBuiltInDisplayId(targetDispId)) {
+                    if (externalCustomAppDrawer && openCustomAppDrawerForDisplay(targetDispId)) {
+                        param.setResult(null);
+                    }
+                    return;
+                }
+                if (!taskbarModsOn()) {
+                    return;
+                }
+                if (customAppDrawer) {
+                    if (openCustomAppDrawerForDisplay(targetDispId)) {
+                        param.setResult(null);
+                    }
+                    return;
+                }
                 if (openDexAppDrawer(targetDispId)) {
                     param.setResult(null);
                 }
@@ -1677,6 +1927,7 @@ public final class LauncherDexTaskbarHook {
                 // Record display ownership for BOTH built-in and external DexPanelManager instances
                 // so external clicks are never misclassified as built-in.
                 boolean builtIn = isBuiltInBindingAndRecordPanelManager(param.thisObject, null);
+                refreshTaskbarLayoutFromBinding(param.thisObject);
                 if (!builtIn) {
                     return;
                 }
@@ -1717,11 +1968,20 @@ public final class LauncherDexTaskbarHook {
                             new String[] {"v", "w"});
                 }
                 try {
-                    View fv = findBindingViewByEntry(param.thisObject, "c", "finder");
-                    if (fv != null) {
-                        trackFinderView(fv, isBuiltInView(fv));
-                    }
+                    captureFromTaskbarBinding(param.thisObject);
                 } catch (Throwable ignored) {}
+            }
+        };
+        XC_MethodHook taskbarButtonClickHook = new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                if (param.args != null && param.args.length > 0 && param.args[0] instanceof Integer) {
+                    int key = ((Integer) param.args[0]).intValue();
+                    if (key == 1) {
+                        // Finder button clicked: close custom Start Menu if open
+                        LauncherStartMenuOverlay.dismissAll();
+                    }
+                }
             }
         };
         for (int i = 0; i < taskbarBindings.size(); i++) {
@@ -1731,6 +1991,11 @@ public final class LauncherDexTaskbarHook {
             } catch (Throwable error) {
                 XposedBridge.log(TAG + ": could not hook finder clicks (" + taskbarBindingCls + "): " + error);
             }
+            try {
+                XposedHelpers.findAndHookMethod(
+                        taskbarBindingCls, loader, "_internalCallbackOnClick", int.class, View.class,
+                        taskbarButtonClickHook);
+            } catch (Throwable ignored) {}
         }
         try {
             Class<?> repo = Class.forName(repoCls, false, loader);
@@ -2212,6 +2477,7 @@ public final class LauncherDexTaskbarHook {
     private static final XC_MethodHook STATUS_CLICK = new XC_MethodHook() {
         @Override
         protected void beforeHookedMethod(MethodHookParam param) {
+            LauncherStartMenuOverlay.dismissAll();
             if (param.args == null || param.args.length == 0) {
                 pushFlag(STATUS_CLICK_EXT_STACK, false);
                 return;
@@ -3238,7 +3504,7 @@ public final class LauncherDexTaskbarHook {
         return null;
     }
 
-    private static View findBindingViewByEntry(Object binding, String preferredField, String entrySubstring) {
+    static View findBindingViewByEntry(Object binding, String preferredField, String entrySubstring) {
         Object preferred = field(binding, preferredField);
         boolean preferredHasNoName = false;
         if (preferred instanceof View) {
@@ -3410,7 +3676,7 @@ public final class LauncherDexTaskbarHook {
         return null;
     }
 
-    private static Object field(Object target, String name) {
+    static Object field(Object target, String name) {
         if (target == null) {
             return null;
         }
@@ -3671,7 +3937,7 @@ public final class LauncherDexTaskbarHook {
         return false;
     }
 
-    private static String entryName(View view) {
+    static String entryName(View view) {
         if (view == null) return null;
         try {
             int id = view.getId();

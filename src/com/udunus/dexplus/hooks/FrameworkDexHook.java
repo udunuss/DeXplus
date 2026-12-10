@@ -690,8 +690,9 @@ public final class FrameworkDexHook {
                             return;
                         }
                         Context cfgCtx = receiverCtx != null ? receiverCtx : ctx;
+                        boolean basicPower = "reboot".equals(action) || "shutdown".equals(action);
                         if (!ModConfig.isModuleEnabled(cfgCtx)
-                                || !ModConfig.isAdvancedPowerMenuEnabled(cfgCtx)) {
+                                || (!basicPower && !ModConfig.isAdvancedPowerMenuEnabled(cfgCtx))) {
                             return;
                         }
                         executePowerAction(ctx, cl, action);
@@ -759,6 +760,20 @@ public final class FrameworkDexHook {
                                         new Class<?>[]{Context.class, String.class, boolean.class},
                                         ctx, "safemode", Boolean.FALSE);
                             }
+                        }
+                    } else if ("reboot".equals(action)) {
+                        XposedHelpers.callStaticMethod(shutdownClass, "reboot",
+                                new Class<?>[]{Context.class, String.class, boolean.class},
+                                ctx, null, Boolean.FALSE);
+                    } else if ("shutdown".equals(action)) {
+                        try {
+                            XposedHelpers.callStaticMethod(shutdownClass, "shutdown",
+                                    new Class<?>[]{Context.class, String.class, boolean.class},
+                                    ctx, "userrequested", Boolean.FALSE);
+                        } catch (Throwable first) {
+                            XposedHelpers.callStaticMethod(shutdownClass, "shutdown",
+                                    new Class<?>[]{Context.class, boolean.class},
+                                    ctx, Boolean.FALSE);
                         }
                     } else if ("recovery".equals(action)
                             || "download".equals(action)

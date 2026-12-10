@@ -10,23 +10,32 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.ColorFilter;
+import android.graphics.Paint;
+import android.graphics.PixelFormat;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.hardware.display.DisplayManager;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.DocumentsContract;
 import android.provider.Settings;
+import android.text.TextUtils;
 import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import android.view.Display;
+import android.view.DragEvent;
 import android.view.Gravity;
+import android.view.InputDevice;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -35,6 +44,7 @@ import android.widget.CompoundButton;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
@@ -67,6 +77,7 @@ public class SettingsActivity extends Activity {
     private static final long SEEKBAR_DEBOUNCE_MS = 300L;
     private static final int MAX_IMPORT_JSON_BYTES = 256 * 1024;
     private static final String POWER_ACTIONS_NONE_SENTINEL = "none";
+    private static final String TAG_ALWAYS_DISABLED = "dexplus_always_disabled";
 
     private static final int COLOR_OVERVIEW = Color.rgb(59, 130, 246);   // Blue
     private static final int COLOR_SHARED = Color.rgb(139, 92, 246);     // Violet
@@ -133,7 +144,7 @@ public class SettingsActivity extends Activity {
             new NavEntry(
                     "INTERNAL DEX",
                     "Taskbar & Panels",
-                    "Built-in display taskbar, panels, search button & scaling",
+                    "Taskbar layout, nav buttons, custom Start Menu, panels & scaling",
                     "BUILT-IN DISPLAY",
                     COLOR_INTERNAL,
                     SettingsNavIconView.ICON_INT_TASKBAR),
@@ -154,7 +165,7 @@ public class SettingsActivity extends Activity {
             new NavEntry(
                     "EXTERNAL DEX",
                     "External Taskbar",
-                    "Connected monitor taskbar scaling, height & search button",
+                    "Monitor taskbar layout, nav buttons, Start Menu & scaling",
                     "EXTERNAL DISPLAYS",
                     COLOR_EXTERNAL,
                     SettingsNavIconView.ICON_EXT_TASKBAR),
@@ -220,6 +231,12 @@ public class SettingsActivity extends Activity {
     private final List<View> mPowerMenuDependents = new ArrayList<>();
     private final List<View> mHeaderMenuDependents = new ArrayList<>();
     private final List<View> mInternalTaskbarDependents = new ArrayList<>();
+    private final List<View> mInternalCustomLayoutDependents = new ArrayList<>();
+    private final List<View> mExternalCustomLayoutDependents = new ArrayList<>();
+    private final List<View> mInternalHomeSliverDependents = new ArrayList<>();
+    private final List<View> mExternalHomeSliverDependents = new ArrayList<>();
+    private final List<View> mInternalCustomDrawerDependents = new ArrayList<>();
+    private final List<View> mExternalCustomDrawerDependents = new ArrayList<>();
     private final List<View> mInternalFileBasedDependents = new ArrayList<>();
     private final List<View> mExternalDesktopDependents = new ArrayList<>();
     private final List<View> mExternalFileBasedDependents = new ArrayList<>();
@@ -459,6 +476,12 @@ public class SettingsActivity extends Activity {
         mPowerMenuDependents.clear();
         mHeaderMenuDependents.clear();
         mInternalTaskbarDependents.clear();
+        mInternalCustomLayoutDependents.clear();
+        mExternalCustomLayoutDependents.clear();
+        mInternalHomeSliverDependents.clear();
+        mExternalHomeSliverDependents.clear();
+        mInternalCustomDrawerDependents.clear();
+        mExternalCustomDrawerDependents.clear();
         mInternalFileBasedDependents.clear();
         mExternalDesktopDependents.clear();
         mExternalFileBasedDependents.clear();
@@ -612,6 +635,48 @@ public class SettingsActivity extends Activity {
         boolean intTaskbarOn = mPrefs.getBoolean(ModConfig.KEY_DEX_TASKBAR_ENABLED, true);
         setGroupEnabled(mInternalTaskbarDependents, intTaskbarOn);
 
+        boolean intCustomLayoutOn = intTaskbarOn
+                && mPrefs.getBoolean(ModConfig.KEY_TASKBAR_CUSTOM_LAYOUT_ENABLED, false);
+        for (int i = 0; i < mInternalCustomLayoutDependents.size(); i++) {
+            View v = mInternalCustomLayoutDependents.get(i);
+            if (v == null) continue;
+            boolean insideDisabledParent = !intTaskbarOn && v.getParent() != null
+                    && mInternalTaskbarDependents.contains(v.getParent());
+            v.setAlpha((intCustomLayoutOn || insideDisabledParent) ? 1.0f : 0.44f);
+            setViewTreeEnabled(v, intCustomLayoutOn);
+        }
+
+        boolean intSliverOn = intCustomLayoutOn
+                && mPrefs.getInt(ModConfig.KEY_TASKBAR_HOME_STYLE, ModConfig.DEFAULT_TASKBAR_HOME_STYLE) == 1;
+        for (int i = 0; i < mInternalHomeSliverDependents.size(); i++) {
+            View v = mInternalHomeSliverDependents.get(i);
+            if (v == null) continue;
+            boolean insideDisabledParent = !intTaskbarOn && v.getParent() != null
+                    && mInternalTaskbarDependents.contains(v.getParent());
+            v.setAlpha((intSliverOn || insideDisabledParent) ? 1.0f : 0.44f);
+            setViewTreeEnabled(v, intSliverOn);
+        }
+
+        boolean extCustomLayoutOn = mPrefs.getBoolean(ModConfig.KEY_EXTERNAL_TASKBAR_CUSTOM_LAYOUT_ENABLED, false);
+        setGroupEnabled(mExternalCustomLayoutDependents, extCustomLayoutOn);
+
+        boolean extSliverOn = extCustomLayoutOn
+                && mPrefs.getInt(ModConfig.KEY_EXTERNAL_TASKBAR_HOME_STYLE, ModConfig.DEFAULT_TASKBAR_HOME_STYLE) == 1;
+        setGroupEnabled(mExternalHomeSliverDependents, extSliverOn);
+
+        boolean intDrawerOn = intTaskbarOn && mPrefs.getBoolean(ModConfig.KEY_CUSTOM_APP_DRAWER, false);
+        for (int i = 0; i < mInternalCustomDrawerDependents.size(); i++) {
+            View v = mInternalCustomDrawerDependents.get(i);
+            if (v == null) continue;
+            boolean insideDisabledParent = !intTaskbarOn && v.getParent() != null
+                    && mInternalTaskbarDependents.contains(v.getParent());
+            v.setAlpha((intDrawerOn || insideDisabledParent) ? 1.0f : 0.44f);
+            setViewTreeEnabled(v, intDrawerOn);
+        }
+
+        boolean extDrawerOn = mPrefs.getBoolean(ModConfig.KEY_EXTERNAL_CUSTOM_APP_DRAWER, false);
+        setGroupEnabled(mExternalCustomDrawerDependents, extDrawerOn);
+
         boolean intFileBased = mPrefs.getBoolean(ModConfig.KEY_DESKTOP_FILE_BASED, false);
         setGroupEnabled(mInternalFileBasedDependents, intFileBased);
 
@@ -644,7 +709,11 @@ public class SettingsActivity extends Activity {
     }
 
     private static void setViewTreeEnabled(View v, boolean enabled) {
-        v.setEnabled(enabled);
+        if (TAG_ALWAYS_DISABLED.equals(v.getTag())) {
+            v.setEnabled(false);
+        } else {
+            v.setEnabled(enabled);
+        }
         if (v instanceof ViewGroup) {
             ViewGroup vg = (ViewGroup) v;
             for (int i = 0; i < vg.getChildCount(); i++) {
@@ -1712,9 +1781,9 @@ public class SettingsActivity extends Activity {
         return page;
     }
 
-    private View buildTaskbarPage(boolean external) {
+    private View buildTaskbarPage(final boolean external) {
         LinearLayout page = createPageContainer();
-        int accent = external ? COLOR_EXTERNAL : COLOR_INTERNAL;
+        final int accent = external ? COLOR_EXTERNAL : COLOR_INTERNAL;
 
         if (external) {
             addInfoBanner(page,
@@ -1722,11 +1791,9 @@ public class SettingsActivity extends Activity {
                     COLOR_EXTERNAL);
         }
 
-        addSectionLabel(page,
-                external ? "EXTERNAL MONITOR TASKBAR" : "BUILT-IN TASKBAR & STATUS AREA",
-                accent);
-        LinearLayout tbCard = createCard();
         if (!external) {
+            addSectionLabel(page, "BUILT-IN TASKBAR & STATUS AREA", accent);
+            LinearLayout tbCard = createCard();
             addSwitchRow(tbCard,
                     "Enable Desktop Taskbar",
                     "Shows the desktop taskbar with running apps, notification badge, quick settings, calendar, and audio controls on the built-in display.",
@@ -1734,18 +1801,96 @@ public class SettingsActivity extends Activity {
             mInternalTaskbarDependents.add(addSwitchRow(tbCard,
                     "Use Standard Notification & Quick Settings Shade",
                     "Clicking notification or quick settings buttons on the built-in taskbar opens the full pull-down system shade instead of compact popups.",
-                    ModConfig.KEY_STATUS_PANEL_MODE, false, true, true));
-            mInternalTaskbarDependents.add(addSwitchRow(tbCard,
-                    "Show Search Button on Taskbar",
-                    "Displays the Finder search button in the built-in taskbar status area.",
-                    ModConfig.KEY_SHOW_DEX_FINDER_BTN, true, false));
-        } else {
-            addSwitchRow(tbCard,
-                    "Show Search Button on External Taskbar",
-                    "Shows or hides the Finder search button on connected external monitors independently of the built-in taskbar.",
-                    ModConfig.KEY_EXTERNAL_SHOW_FINDER_BTN, true, false);
+                    ModConfig.KEY_STATUS_PANEL_MODE, false, false, true));
+            page.addView(tbCard);
         }
-        page.addView(tbCard);
+
+        addSectionLabel(page,
+                external ? "EXTERNAL TASKBAR LAYOUT & ITEMS" : "TASKBAR LAYOUT & ITEMS",
+                accent);
+        LinearLayout layoutCard = createCard();
+        addSwitchRow(layoutCard,
+                "Enable Custom Taskbar Layout",
+                "Customize taskbar zones, item order, Show Desktop strip, and navigation buttons. Turn off to restore Samsung's stock navigation bar and taskbar placement while keeping your saved arrangement.",
+                external ? ModConfig.KEY_EXTERNAL_TASKBAR_CUSTOM_LAYOUT_ENABLED : ModConfig.KEY_TASKBAR_CUSTOM_LAYOUT_ENABLED,
+                false, true);
+        LinearLayout alignRow = addChoiceRow(layoutCard,
+                "Main Bar Alignment",
+                "Aligns the main taskbar group (Pinned & Running Apps and any items placed in Main Bar) to the center or left edge.",
+                external ? ModConfig.KEY_EXTERNAL_TASKBAR_ALIGNMENT : ModConfig.KEY_TASKBAR_ALIGNMENT,
+                new String[]{
+                        "Center",
+                        "Left Edge (Default)"
+                },
+                ModConfig.DEFAULT_TASKBAR_ALIGNMENT, accent, true);
+        LinearLayout homeStyleRow = addChoiceRow(layoutCard,
+                "Home / Show Desktop Style",
+                "Show a standard Home icon, or remove the icon and keep a clickable Show Desktop strip (great in Far Right like Windows).",
+                external ? ModConfig.KEY_EXTERNAL_TASKBAR_HOME_STYLE : ModConfig.KEY_TASKBAR_HOME_STYLE,
+                new String[]{
+                        "Standard Icon",
+                        "Iconless Strip (Show Desktop)"
+                },
+                ModConfig.DEFAULT_TASKBAR_HOME_STYLE, accent, true);
+        SeekBarRowHandle sliverHandle = addSeekBarRow(layoutCard,
+                "Home Strip Thickness",
+                "Clickable width of the iconless Show Desktop strip (Default: 15 dp).",
+                external ? ModConfig.KEY_EXTERNAL_TASKBAR_HOME_SLIVER_DP : ModConfig.KEY_TASKBAR_HOME_SLIVER_DP,
+                6, 36, ModConfig.DEFAULT_TASKBAR_HOME_SLIVER_DP, " dp", true, true, accent);
+        LinearLayout editorSection = addTaskbarItemsEditorSection(layoutCard, external, accent);
+        if (!external) {
+            mInternalTaskbarDependents.add(layoutCard);
+            mInternalCustomLayoutDependents.add(alignRow);
+            mInternalCustomLayoutDependents.add(homeStyleRow);
+            mInternalCustomLayoutDependents.add(editorSection);
+            mInternalHomeSliverDependents.add(sliverHandle.container);
+        } else {
+            mExternalCustomLayoutDependents.add(alignRow);
+            mExternalCustomLayoutDependents.add(homeStyleRow);
+            mExternalCustomLayoutDependents.add(editorSection);
+            mExternalHomeSliverDependents.add(sliverHandle.container);
+        }
+        page.addView(layoutCard);
+
+        addSectionLabel(page,
+                external ? "EXTERNAL CUSTOM APP DRAWER (START MENU)" : "CUSTOM APP DRAWER (START MENU)",
+                accent);
+        LinearLayout drawerCard = createCard();
+        addSwitchRow(drawerCard,
+                "Enable Custom App Drawer",
+                "Replaces Samsung's app drawer with a desktop-style Start Menu featuring search, Pinned apps, Recent sort, and right-click actions (works with the App Drawer button and Super/Windows key).",
+                external ? ModConfig.KEY_EXTERNAL_CUSTOM_APP_DRAWER : ModConfig.KEY_CUSTOM_APP_DRAWER,
+                false, true);
+        LinearLayout styleRow = addChoiceRow(drawerCard,
+                "App Drawer Style",
+                "Start Menu popup anchored above the taskbar button, or a wide desktop full panel (shared across displays).",
+                ModConfig.KEY_APP_DRAWER_STYLE,
+                new String[]{
+                        "Start Menu Popup (Windows Style)",
+                        "Desktop Full Panel"
+                },
+                0, accent, true);
+        SeekBarRowHandle colsHandle = addSeekBarRow(drawerCard,
+                "App Drawer Columns",
+                "Grid column count for the Start Menu popup; Full Panel adds 2 extra columns automatically (Default: 5).",
+                ModConfig.KEY_APP_DRAWER_COLUMNS,
+                4, 8, 5, " cols", true, true, accent);
+        SeekBarRowHandle drawerScaleHandle = addSeekBarRow(drawerCard,
+                "App Drawer Icon Size",
+                "Scales app icons and labels inside the custom App Drawer (Default: 100%).",
+                ModConfig.KEY_APP_DRAWER_ICON_SCALE,
+                70, 130, 100, "%", false, true, accent);
+        if (!external) {
+            mInternalTaskbarDependents.add(drawerCard);
+            mInternalCustomDrawerDependents.add(styleRow);
+            mInternalCustomDrawerDependents.add(colsHandle.container);
+            mInternalCustomDrawerDependents.add(drawerScaleHandle.container);
+        } else {
+            mExternalCustomDrawerDependents.add(styleRow);
+            mExternalCustomDrawerDependents.add(colsHandle.container);
+            mExternalCustomDrawerDependents.add(drawerScaleHandle.container);
+        }
+        page.addView(drawerCard);
 
         addSectionLabel(page,
                 external ? "EXTERNAL TASKBAR SIZING" : "BUILT-IN TASKBAR SIZING",
@@ -1771,6 +1916,791 @@ public class SettingsActivity extends Activity {
         page.addView(scaleCard);
 
         return page;
+    }
+
+    private LinearLayout addTaskbarItemsEditorSection(LinearLayout card, final boolean external, final int accentColor) {
+        final String specKey = external
+                ? ModConfig.KEY_EXTERNAL_TASKBAR_LAYOUT_SPEC : ModConfig.KEY_TASKBAR_LAYOUT_SPEC;
+        final String legacyFinderKey = external
+                ? ModConfig.KEY_EXTERNAL_SHOW_FINDER_BTN : ModConfig.KEY_SHOW_DEX_FINDER_BTN;
+        final String alignKey = external
+                ? ModConfig.KEY_EXTERNAL_TASKBAR_ALIGNMENT : ModConfig.KEY_TASKBAR_ALIGNMENT;
+        final String homeStyleKey = external
+                ? ModConfig.KEY_EXTERNAL_TASKBAR_HOME_STYLE : ModConfig.KEY_TASKBAR_HOME_STYLE;
+        final String homeSliverKey = external
+                ? ModConfig.KEY_EXTERNAL_TASKBAR_HOME_SLIVER_DP : ModConfig.KEY_TASKBAR_HOME_SLIVER_DP;
+
+        final LinearLayout sectionContainer = new LinearLayout(this);
+        sectionContainer.setOrientation(LinearLayout.VERTICAL);
+
+        LinearLayout headerRow = new LinearLayout(this);
+        headerRow.setOrientation(mIsCompact ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
+        headerRow.setGravity(mIsCompact ? Gravity.START : Gravity.CENTER_VERTICAL);
+        headerRow.setPadding(dp(18), dp(14), dp(18), dp(10));
+
+        LinearLayout textCol = new LinearLayout(this);
+        textCol.setOrientation(LinearLayout.VERTICAL);
+
+        TextView titleTv = new TextView(this);
+        titleTv.setText("Taskbar Items, Placement & Order");
+        titleTv.setTextColor(mTextPrimary);
+        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
+        titleTv.setTypeface(mTypefaceMedium);
+        textCol.addView(titleTv);
+
+        TextView sumTv = new TextView(this);
+        sumTv.setText("Drag items across zones or up/down to reorder live. Toggle switches to show or hide buttons.");
+        sumTv.setTextColor(mTextSecondary);
+        sumTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f);
+        LinearLayout.LayoutParams sumLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sumLp.topMargin = dp(2);
+        textCol.addView(sumTv, sumLp);
+
+        headerRow.addView(textCol, mIsCompact
+                ? new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                : new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        final LinearLayout previewContainer = new LinearLayout(this);
+        previewContainer.setOrientation(LinearLayout.HORIZONTAL);
+        previewContainer.setGravity(Gravity.CENTER_VERTICAL);
+
+        final LinearLayout itemsList = new LinearLayout(this);
+        itemsList.setOrientation(LinearLayout.VERTICAL);
+        itemsList.setPadding(dp(16), dp(2), dp(16), dp(16));
+
+        final Runnable[] refreshHolder = new Runnable[1];
+        refreshHolder[0] = new Runnable() {
+            @Override
+            public void run() {
+                populateTaskbarItemsEditor(previewContainer, itemsList, external, accentColor, refreshHolder[0]);
+            }
+        };
+
+        Button resetBtn = createStyledButton("Reset Layout", mSurfaceElevated, mTextPrimary);
+        resetBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (!v.isEnabled()) return;
+                mPrefs.edit()
+                        .putString(specKey, ModConfig.DEFAULT_TASKBAR_LAYOUT_SPEC)
+                        .putInt(alignKey, ModConfig.DEFAULT_TASKBAR_ALIGNMENT)
+                        .putInt(homeStyleKey, ModConfig.DEFAULT_TASKBAR_HOME_STYLE)
+                        .putInt(homeSliverKey, ModConfig.DEFAULT_TASKBAR_HOME_SLIVER_DP)
+                        .putBoolean(legacyFinderKey, true)
+                        .commit();
+                ModConfig.broadcastChanges(SettingsActivity.this, mPrefs);
+                syncControlsFromPrefs();
+                refreshDependentControls();
+            }
+        });
+        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        if (mIsCompact) {
+            rLp.topMargin = dp(8);
+        } else {
+            rLp.setMarginStart(dp(12));
+        }
+        headerRow.addView(resetBtn, rLp);
+        sectionContainer.addView(headerRow);
+
+        // Live miniature taskbar preview strip
+        LinearLayout previewWrap = new LinearLayout(this);
+        previewWrap.setOrientation(LinearLayout.VERTICAL);
+        previewWrap.setPadding(dp(16), dp(2), dp(16), dp(12));
+
+        GradientDrawable pvBg = new GradientDrawable();
+        pvBg.setColor(mIsDark ? Color.rgb(13, 18, 30) : Color.rgb(226, 232, 240));
+        pvBg.setCornerRadius(dp(12));
+        pvBg.setStroke(dp(1), mCardStrokeColor);
+        previewContainer.setBackground(pvBg);
+        previewContainer.setPadding(dp(8), dp(8), dp(8), dp(8));
+        previewContainer.setMinimumHeight(dp(40));
+        previewWrap.addView(previewContainer, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        sectionContainer.addView(previewWrap);
+
+        sectionContainer.addView(itemsList, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        card.addView(sectionContainer, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        refreshHolder[0].run();
+        mPrefSyncUpdaters.add(refreshHolder[0]);
+        return sectionContainer;
+    }
+
+    private void populateTaskbarItemsEditor(
+            LinearLayout previewBar,
+            LinearLayout listContainer,
+            final boolean external,
+            final int accentColor,
+            final Runnable refreshSelf) {
+        final String specKey = external
+                ? ModConfig.KEY_EXTERNAL_TASKBAR_LAYOUT_SPEC : ModConfig.KEY_TASKBAR_LAYOUT_SPEC;
+        final String legacyFinderKey = external
+                ? ModConfig.KEY_EXTERNAL_SHOW_FINDER_BTN : ModConfig.KEY_SHOW_DEX_FINDER_BTN;
+        final String alignKey = external
+                ? ModConfig.KEY_EXTERNAL_TASKBAR_ALIGNMENT : ModConfig.KEY_TASKBAR_ALIGNMENT;
+        final String homeStyleKey = external
+                ? ModConfig.KEY_EXTERNAL_TASKBAR_HOME_STYLE : ModConfig.KEY_TASKBAR_HOME_STYLE;
+        final String homeSliverKey = external
+                ? ModConfig.KEY_EXTERNAL_TASKBAR_HOME_SLIVER_DP : ModConfig.KEY_TASKBAR_HOME_SLIVER_DP;
+        final String customEnabledKey = external
+                ? ModConfig.KEY_EXTERNAL_TASKBAR_CUSTOM_LAYOUT_ENABLED : ModConfig.KEY_TASKBAR_CUSTOM_LAYOUT_ENABLED;
+
+        final boolean editorInteractive = mPrefs.getBoolean(customEnabledKey, false)
+                && (external || mPrefs.getBoolean(ModConfig.KEY_DEX_TASKBAR_ENABLED, true));
+
+        final List<ModConfig.TaskbarItemSpec> items = ModConfig.parseTaskbarLayout(
+                mPrefs.getString(specKey, null),
+                mPrefs.getBoolean(legacyFinderKey, true));
+        final int align = mPrefs.getInt(alignKey, ModConfig.DEFAULT_TASKBAR_ALIGNMENT);
+        final int homeStyle = mPrefs.getInt(homeStyleKey, ModConfig.DEFAULT_TASKBAR_HOME_STYLE);
+        final int homeSliverDp = mPrefs.getInt(homeSliverKey, ModConfig.DEFAULT_TASKBAR_HOME_SLIVER_DP);
+
+        // ---- 1. Rebuild miniature taskbar preview ----
+        previewBar.removeAllViews();
+        LinearLayout leftGrp = new LinearLayout(this);
+        leftGrp.setOrientation(LinearLayout.HORIZONTAL);
+        leftGrp.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout mainGrp = new LinearLayout(this);
+        mainGrp.setOrientation(LinearLayout.HORIZONTAL);
+        mainGrp.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout rightGrp = new LinearLayout(this);
+        rightGrp.setOrientation(LinearLayout.HORIZONTAL);
+        rightGrp.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout farRightGrp = new LinearLayout(this);
+        farRightGrp.setOrientation(LinearLayout.HORIZONTAL);
+        farRightGrp.setGravity(Gravity.CENTER_VERTICAL);
+
+        for (int i = 0; i < items.size(); i++) {
+            ModConfig.TaskbarItemSpec it = items.get(i);
+            if (!it.visible) continue;
+            View chip = createPreviewChip(it.id, homeStyle == 1, accentColor);
+            if (ModConfig.TB_ZONE_LEFT.equals(it.zone)) {
+                leftGrp.addView(chip);
+            } else if (ModConfig.TB_ZONE_RIGHT.equals(it.zone)) {
+                rightGrp.addView(chip);
+            } else if (ModConfig.TB_ZONE_FAR_RIGHT.equals(it.zone)) {
+                farRightGrp.addView(chip);
+            } else {
+                mainGrp.addView(chip);
+            }
+        }
+
+        if (leftGrp.getChildCount() > 0) {
+            previewBar.addView(leftGrp);
+        }
+        if (align == 0) {
+            previewBar.addView(new View(this), new LinearLayout.LayoutParams(0, dp(1), 1f));
+        } else {
+            LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            mLp.setMarginStart(leftGrp.getChildCount() > 0 ? dp(6) : 0);
+            mainGrp.setLayoutParams(mLp);
+        }
+        previewBar.addView(mainGrp);
+        previewBar.addView(new View(this), new LinearLayout.LayoutParams(0, dp(1), 1f));
+        if (rightGrp.getChildCount() > 0) {
+            previewBar.addView(rightGrp);
+        }
+        previewBar.addView(createPreviewStatusChip());
+        if (farRightGrp.getChildCount() > 0) {
+            previewBar.addView(farRightGrp);
+        }
+
+        // ---- 2. Rebuild 4 interactive drag-and-drop Zone Containers ----
+        listContainer.removeAllViews();
+        final String[] zoneKeys = new String[]{
+                ModConfig.TB_ZONE_LEFT,
+                ModConfig.TB_ZONE_MAIN,
+                ModConfig.TB_ZONE_RIGHT,
+                ModConfig.TB_ZONE_FAR_RIGHT
+        };
+        final String[] zoneTitles = new String[]{
+                "LEFT EDGE",
+                "MAIN BAR",
+                "RIGHT (BEFORE STATUS)",
+                "FAR RIGHT (AFTER STATUS)"
+        };
+
+        final int zoneBgNormal = mIsDark ? Color.rgb(15, 22, 36) : Color.rgb(241, 245, 249);
+        final int zoneBgHighlight = Color.argb(mIsDark ? 42 : 24,
+                Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor));
+        final int itemBgNormal = mCardColor;
+
+        for (int z = 0; z < zoneKeys.length; z++) {
+            final String zoneKey = zoneKeys[z];
+            final List<ModConfig.TaskbarItemSpec> zoneItems = new ArrayList<>();
+            for (int i = 0; i < items.size(); i++) {
+                if (zoneKey.equals(items.get(i).zone)) {
+                    zoneItems.add(items.get(i));
+                }
+            }
+
+            final LinearLayout zoneBox = new LinearLayout(this);
+            zoneBox.setOrientation(LinearLayout.VERTICAL);
+            zoneBox.setPadding(dp(10), dp(10), dp(10), dp(10));
+            final GradientDrawable zoneBg = new GradientDrawable();
+            zoneBg.setColor(zoneBgNormal);
+            zoneBg.setCornerRadius(dp(12));
+            zoneBg.setStroke(dp(1), mCardStrokeColor);
+            zoneBox.setBackground(zoneBg);
+
+            // Zone header line
+            LinearLayout zHeader = new LinearLayout(this);
+            zHeader.setOrientation(LinearLayout.HORIZONTAL);
+            zHeader.setGravity(Gravity.CENTER_VERTICAL);
+            zHeader.setPadding(dp(4), 0, dp(4), dp(6));
+
+            TextView zTitle = new TextView(this);
+            zTitle.setText(zoneTitles[z]);
+            zTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+            zTitle.setTypeface(mTypefaceBold);
+            zTitle.setLetterSpacing(0.08f);
+            zTitle.setTextColor(accentColor);
+            zHeader.addView(zTitle, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            TextView zCount = new TextView(this);
+            zCount.setText(zoneItems.isEmpty() ? "Empty" : (zoneItems.size() + (zoneItems.size() == 1 ? " item" : " items")));
+            zCount.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+            zCount.setTextColor(mTextSecondary);
+            zHeader.addView(zCount);
+            zoneBox.addView(zHeader);
+
+            // Zone-level drop target (catches drops into empty zones or below existing items)
+            zoneBox.setOnDragListener(new View.OnDragListener() {
+                @Override
+                public boolean onDrag(View v, DragEvent event) {
+                    if (!v.isEnabled()) return false;
+                    String draggedId = extractDraggedItemId(event);
+                    if (draggedId == null) return false;
+                    if (ModConfig.TB_ITEM_APPS.equals(draggedId) && !ModConfig.TB_ZONE_MAIN.equals(zoneKey)) {
+                        return false;
+                    }
+                    switch (event.getAction()) {
+                        case DragEvent.ACTION_DRAG_STARTED:
+                            return true;
+                        case DragEvent.ACTION_DRAG_ENTERED:
+                            zoneBg.setColor(zoneBgHighlight);
+                            zoneBg.setStroke(dp(2), accentColor);
+                            return true;
+                        case DragEvent.ACTION_DRAG_LOCATION:
+                            maybeAutoScrollDuringDrag(v, event.getY());
+                            return true;
+                        case DragEvent.ACTION_DRAG_EXITED:
+                        case DragEvent.ACTION_DRAG_ENDED:
+                            zoneBg.setColor(zoneBgNormal);
+                            zoneBg.setStroke(dp(1), mCardStrokeColor);
+                            return true;
+                        case DragEvent.ACTION_DROP:
+                            zoneBg.setColor(zoneBgNormal);
+                            zoneBg.setStroke(dp(1), mCardStrokeColor);
+                            if (moveTaskbarItem(items, draggedId, zoneKey, null, true)) {
+                                saveTaskbarItems(specKey, legacyFinderKey, items);
+                                mUiHandler.post(refreshSelf);
+                            }
+                            return true;
+                        default:
+                            return false;
+                    }
+                }
+            });
+
+            if (zoneItems.isEmpty()) {
+                TextView emptyTv = new TextView(this);
+                emptyTv.setText("Drop items here");
+                emptyTv.setTextColor(mTextSecondary);
+                emptyTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+                emptyTv.setGravity(Gravity.CENTER);
+                emptyTv.setPadding(dp(8), dp(12), dp(8), dp(12));
+                GradientDrawable emptyBg = new GradientDrawable();
+                emptyBg.setColor(Color.TRANSPARENT);
+                emptyBg.setCornerRadius(dp(8));
+                emptyBg.setStroke(dp(1), mDividerColor, dp(4), dp(4));
+                emptyTv.setBackground(emptyBg);
+                zoneBox.addView(emptyTv, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            } else {
+                for (int r = 0; r < zoneItems.size(); r++) {
+                    final ModConfig.TaskbarItemSpec item = zoneItems.get(r);
+                    final boolean isApps = ModConfig.TB_ITEM_APPS.equals(item.id);
+                    final boolean isHome = ModConfig.TB_ITEM_HOME.equals(item.id);
+
+                    final LinearLayout slotWrap = new LinearLayout(this);
+                    slotWrap.setOrientation(LinearLayout.VERTICAL);
+
+                    final View topIndicator = new View(this);
+                    GradientDrawable topIndBg = new GradientDrawable();
+                    topIndBg.setColor(accentColor);
+                    topIndBg.setCornerRadius(dp(2));
+                    topIndicator.setBackground(topIndBg);
+                    topIndicator.setVisibility(View.INVISIBLE);
+                    LinearLayout.LayoutParams topIndLp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, dp(3));
+                    topIndLp.bottomMargin = dp(2);
+                    slotWrap.addView(topIndicator, topIndLp);
+
+                    final LinearLayout itemCard = new LinearLayout(this);
+                    itemCard.setOrientation(LinearLayout.HORIZONTAL);
+                    itemCard.setGravity(Gravity.CENTER_VERTICAL);
+                    itemCard.setPadding(dp(8), dp(9), dp(12), dp(9));
+                    final GradientDrawable itemBg = new GradientDrawable();
+                    itemBg.setColor(itemBgNormal);
+                    itemBg.setCornerRadius(dp(10));
+                    itemBg.setStroke(dp(1), mCardStrokeColor);
+                    itemCard.setBackground(itemBg);
+
+                    // Left 6-dot drag grip handle (instant drag on mouse OR touch)
+                    FrameLayout gripBox = new FrameLayout(this);
+                    gripBox.setContentDescription("Drag to reorder " + ModConfig.taskbarItemLabel(item.id));
+                    ImageView gripIv = new ImageView(this);
+                    gripIv.setImageDrawable(new DragGripDrawable(mTextSecondary));
+                    gripBox.addView(gripIv, new FrameLayout.LayoutParams(dp(14), dp(18), Gravity.CENTER));
+                    gripBox.setOnTouchListener(new View.OnTouchListener() {
+                        private float downX;
+                        private float downY;
+                        private boolean started;
+
+                        @Override
+                        public boolean onTouch(View v, MotionEvent event) {
+                            if (!v.isEnabled()) return false;
+                            switch (event.getActionMasked()) {
+                                case MotionEvent.ACTION_DOWN:
+                                    downX = event.getX();
+                                    downY = event.getY();
+                                    started = false;
+                                    if (v.getParent() != null) {
+                                        v.getParent().requestDisallowInterceptTouchEvent(true);
+                                    }
+                                    return true;
+                                case MotionEvent.ACTION_MOVE:
+                                    if (!started) {
+                                        float dx = event.getX() - downX;
+                                        float dy = event.getY() - downY;
+                                        if (Math.hypot(dx, dy) >= dp(4)) {
+                                            started = true;
+                                            beginTaskbarItemDrag(itemCard, item.id);
+                                        }
+                                    }
+                                    return true;
+                                case MotionEvent.ACTION_UP:
+                                case MotionEvent.ACTION_CANCEL:
+                                    if (v.getParent() != null) {
+                                        v.getParent().requestDisallowInterceptTouchEvent(false);
+                                    }
+                                    return true;
+                                default:
+                                    return false;
+                            }
+                        }
+                    });
+                    LinearLayout.LayoutParams gripLp = new LinearLayout.LayoutParams(dp(30), dp(34));
+                    gripLp.setMarginEnd(dp(4));
+                    itemCard.addView(gripBox, gripLp);
+
+                    // Item title & subtitle (also draggable via mouse drag or touch long-press)
+                    LinearLayout infoCol = new LinearLayout(this);
+                    infoCol.setOrientation(LinearLayout.VERTICAL);
+
+                    TextView nameTv = new TextView(this);
+                    nameTv.setText(ModConfig.taskbarItemLabel(item.id));
+                    nameTv.setTextColor(item.visible ? mTextPrimary : mTextSecondary);
+                    nameTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.8f);
+                    nameTv.setTypeface(mTypefaceMedium);
+                    infoCol.addView(nameTv);
+
+                    String sub;
+                    if (isApps) {
+                        sub = "Always shown · Stays in Main Bar";
+                    } else if (!item.visible) {
+                        sub = "Hidden";
+                    } else if (isHome && homeStyle == 1) {
+                        sub = "Iconless strip (" + homeSliverDp + " dp)";
+                    } else {
+                        sub = "Drag to move or reorder";
+                    }
+                    TextView subTv = new TextView(this);
+                    subTv.setText(sub);
+                    subTv.setTextColor(mTextSecondary);
+                    subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.4f);
+                    infoCol.addView(subTv);
+
+                    infoCol.setOnLongClickListener(new View.OnLongClickListener() {
+                        @Override
+                        public boolean onLongClick(View v) {
+                            if (!v.isEnabled()) return false;
+                            return beginTaskbarItemDrag(itemCard, item.id);
+                        }
+                    });
+                    infoCol.setOnTouchListener(new View.OnTouchListener() {
+                        private float downX;
+                        private float downY;
+                        private boolean started;
+                        private boolean mouseDrag;
+
+                        @Override
+                        public boolean onTouch(View v, MotionEvent event) {
+                            if (!v.isEnabled()) return false;
+                            switch (event.getActionMasked()) {
+                                case MotionEvent.ACTION_DOWN:
+                                    downX = event.getX();
+                                    downY = event.getY();
+                                    started = false;
+                                    mouseDrag = event.isFromSource(InputDevice.SOURCE_MOUSE)
+                                            && (event.getButtonState() & MotionEvent.BUTTON_PRIMARY) != 0;
+                                    if (mouseDrag && v.getParent() != null) {
+                                        v.getParent().requestDisallowInterceptTouchEvent(true);
+                                    }
+                                    return false;
+                                case MotionEvent.ACTION_MOVE:
+                                    if (mouseDrag && !started) {
+                                        float dx = event.getX() - downX;
+                                        float dy = event.getY() - downY;
+                                        if (Math.hypot(dx, dy) >= dp(6)) {
+                                            started = true;
+                                            beginTaskbarItemDrag(itemCard, item.id);
+                                            return true;
+                                        }
+                                    }
+                                    return false;
+                                case MotionEvent.ACTION_UP:
+                                case MotionEvent.ACTION_CANCEL:
+                                    if (mouseDrag && v.getParent() != null) {
+                                        v.getParent().requestDisallowInterceptTouchEvent(false);
+                                    }
+                                    mouseDrag = false;
+                                    return false;
+                                default:
+                                    return false;
+                            }
+                        }
+                    });
+                    itemCard.addView(infoCol, new LinearLayout.LayoutParams(
+                            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                    // Right Show / Hide toggle (locked ON for Pinned & Running Apps)
+                    Switch visSw = new Switch(this);
+                    visSw.setChecked(item.visible);
+                    if (isApps) {
+                        visSw.setTag(TAG_ALWAYS_DISABLED);
+                        visSw.setEnabled(false);
+                        visSw.setAlpha(0.45f);
+                    } else {
+                        visSw.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+                            @Override
+                            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                                if (mSuppressPrefCallbacks) return;
+                                item.visible = isChecked;
+                                saveTaskbarItems(specKey, legacyFinderKey, items);
+                                mUiHandler.post(refreshSelf);
+                            }
+                        });
+                    }
+                    LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    swLp.setMarginStart(dp(8));
+                    itemCard.addView(visSw, swLp);
+
+                    slotWrap.addView(itemCard, new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                    final View bottomIndicator = new View(this);
+                    GradientDrawable botIndBg = new GradientDrawable();
+                    botIndBg.setColor(accentColor);
+                    botIndBg.setCornerRadius(dp(2));
+                    bottomIndicator.setBackground(botIndBg);
+                    bottomIndicator.setVisibility(View.INVISIBLE);
+                    LinearLayout.LayoutParams botIndLp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, dp(3));
+                    botIndLp.topMargin = dp(2);
+                    slotWrap.addView(bottomIndicator, botIndLp);
+
+                    // Item-level drop target for precise before/after reordering
+                    slotWrap.setOnDragListener(new View.OnDragListener() {
+                        @Override
+                        public boolean onDrag(View v, DragEvent event) {
+                            if (!v.isEnabled()) return false;
+                            String draggedId = extractDraggedItemId(event);
+                            if (draggedId == null) return false;
+                            if (ModConfig.TB_ITEM_APPS.equals(draggedId) && !ModConfig.TB_ZONE_MAIN.equals(zoneKey)) {
+                                return false;
+                            }
+                            switch (event.getAction()) {
+                                case DragEvent.ACTION_DRAG_STARTED:
+                                    if (item.id.equals(draggedId)) {
+                                        itemCard.setAlpha(0.35f);
+                                    }
+                                    return true;
+                                case DragEvent.ACTION_DRAG_ENTERED:
+                                case DragEvent.ACTION_DRAG_LOCATION:
+                                    maybeAutoScrollDuringDrag(v, event.getY());
+                                    if (!item.id.equals(draggedId)) {
+                                        boolean after = event.getY() >= v.getHeight() * 0.5f;
+                                        topIndicator.setVisibility(after ? View.INVISIBLE : View.VISIBLE);
+                                        bottomIndicator.setVisibility(after ? View.VISIBLE : View.INVISIBLE);
+                                    }
+                                    return true;
+                                case DragEvent.ACTION_DRAG_EXITED:
+                                    topIndicator.setVisibility(View.INVISIBLE);
+                                    bottomIndicator.setVisibility(View.INVISIBLE);
+                                    return true;
+                                case DragEvent.ACTION_DRAG_ENDED:
+                                    topIndicator.setVisibility(View.INVISIBLE);
+                                    bottomIndicator.setVisibility(View.INVISIBLE);
+                                    itemCard.setAlpha(1.0f);
+                                    return true;
+                                case DragEvent.ACTION_DROP:
+                                    topIndicator.setVisibility(View.INVISIBLE);
+                                    bottomIndicator.setVisibility(View.INVISIBLE);
+                                    itemCard.setAlpha(1.0f);
+                                    boolean after = event.getY() >= v.getHeight() * 0.5f;
+                                    if (moveTaskbarItem(items, draggedId, zoneKey, item.id, after)) {
+                                        saveTaskbarItems(specKey, legacyFinderKey, items);
+                                        mUiHandler.post(refreshSelf);
+                                    }
+                                    return true;
+                                default:
+                                    return false;
+                            }
+                        }
+                    });
+
+                    zoneBox.addView(slotWrap, new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                }
+            }
+
+            LinearLayout.LayoutParams zLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (z < zoneKeys.length - 1) {
+                zLp.bottomMargin = dp(10);
+            }
+            listContainer.addView(zoneBox, zLp);
+        }
+
+        if (!editorInteractive) {
+            setViewTreeEnabled(listContainer, false);
+        }
+    }
+
+    private boolean beginTaskbarItemDrag(View itemCard, String itemId) {
+        if (itemCard == null || itemId == null) return false;
+        try {
+            ClipData clip = ClipData.newPlainText("dexplus_tb_item", itemId);
+            View.DragShadowBuilder shadow = new View.DragShadowBuilder(itemCard);
+            if (Build.VERSION.SDK_INT >= 24) {
+                return itemCard.startDragAndDrop(clip, shadow, itemId, 0);
+            }
+            @SuppressWarnings("deprecation")
+            boolean ok = itemCard.startDrag(clip, shadow, itemId, 0);
+            return ok;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static String extractDraggedItemId(DragEvent event) {
+        if (event == null) return null;
+        Object local = event.getLocalState();
+        if (local instanceof String) {
+            return (String) local;
+        }
+        return null;
+    }
+
+    private void maybeAutoScrollDuringDrag(View targetView, float localY) {
+        if (mContentScroll == null || targetView == null) return;
+        try {
+            int[] scrollLoc = new int[2];
+            int[] viewLoc = new int[2];
+            mContentScroll.getLocationOnScreen(scrollLoc);
+            targetView.getLocationOnScreen(viewLoc);
+            float relY = (viewLoc[1] + localY) - scrollLoc[1];
+            int scrollH = mContentScroll.getHeight();
+            int edge = dp(52);
+            if (relY < edge) {
+                mContentScroll.smoothScrollBy(0, -dp(14));
+            } else if (relY > scrollH - edge) {
+                mContentScroll.smoothScrollBy(0, dp(14));
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private boolean moveTaskbarItem(
+            List<ModConfig.TaskbarItemSpec> items,
+            String draggedId,
+            String targetZone,
+            String targetItemId,
+            boolean insertAfter) {
+        if (items == null || draggedId == null || targetZone == null) return false;
+        if (ModConfig.TB_ITEM_APPS.equals(draggedId) && !ModConfig.TB_ZONE_MAIN.equals(targetZone)) {
+            return false;
+        }
+        if (targetItemId != null && targetItemId.equals(draggedId)) {
+            return false;
+        }
+
+        ModConfig.TaskbarItemSpec dragged = null;
+        int oldIndex = -1;
+        for (int i = 0; i < items.size(); i++) {
+            if (draggedId.equals(items.get(i).id)) {
+                dragged = items.get(i);
+                oldIndex = i;
+                break;
+            }
+        }
+        if (dragged == null) return false;
+
+        items.remove(oldIndex);
+        dragged.zone = targetZone;
+
+        int insertIndex = -1;
+        if (targetItemId != null) {
+            for (int i = 0; i < items.size(); i++) {
+                if (targetItemId.equals(items.get(i).id)) {
+                    insertIndex = insertAfter ? (i + 1) : i;
+                    break;
+                }
+            }
+        }
+        if (insertIndex < 0) {
+            // Append right after the last existing item in targetZone (or at end of list).
+            int lastInZone = -1;
+            for (int i = 0; i < items.size(); i++) {
+                if (targetZone.equals(items.get(i).zone)) {
+                    lastInZone = i;
+                }
+            }
+            insertIndex = (lastInZone >= 0) ? (lastInZone + 1) : items.size();
+        }
+        insertIndex = Math.max(0, Math.min(insertIndex, items.size()));
+        items.add(insertIndex, dragged);
+        return true;
+    }
+
+    private void saveTaskbarItems(String specKey, String legacyFinderKey, List<ModConfig.TaskbarItemSpec> items) {
+        boolean finderVis = true;
+        for (int i = 0; i < items.size(); i++) {
+            if (ModConfig.TB_ITEM_FINDER.equals(items.get(i).id)) {
+                finderVis = items.get(i).visible;
+                break;
+            }
+        }
+        mPrefs.edit()
+                .putString(specKey, ModConfig.serializeTaskbarLayout(items))
+                .putBoolean(legacyFinderKey, finderVis)
+                .commit();
+        ModConfig.broadcastChanges(this, mPrefs);
+    }
+
+    private static final class DragGripDrawable extends Drawable {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        DragGripDrawable(int color) {
+            paint.setColor(color);
+            paint.setStyle(Paint.Style.FILL);
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            android.graphics.Rect b = getBounds();
+            float w = b.width();
+            float h = b.height();
+            if (w <= 0f || h <= 0f) return;
+            float r = Math.max(1.4f, Math.min(w, h) * 0.11f);
+            float cx1 = b.left + w * 0.32f;
+            float cx2 = b.left + w * 0.68f;
+            float cy1 = b.top + h * 0.22f;
+            float cy2 = b.top + h * 0.50f;
+            float cy3 = b.top + h * 0.78f;
+            canvas.drawCircle(cx1, cy1, r, paint);
+            canvas.drawCircle(cx2, cy1, r, paint);
+            canvas.drawCircle(cx1, cy2, r, paint);
+            canvas.drawCircle(cx2, cy2, r, paint);
+            canvas.drawCircle(cx1, cy3, r, paint);
+            canvas.drawCircle(cx2, cy3, r, paint);
+        }
+
+        @Override
+        public void setAlpha(int alpha) {
+            paint.setAlpha(alpha);
+            invalidateSelf();
+        }
+
+        @Override
+        public void setColorFilter(ColorFilter colorFilter) {
+            paint.setColorFilter(colorFilter);
+            invalidateSelf();
+        }
+
+        @Override
+        public int getOpacity() {
+            return PixelFormat.TRANSLUCENT;
+        }
+    }
+
+    private View createPreviewChip(String itemId, boolean homeSliver, int accentColor) {
+        if (ModConfig.TB_ITEM_HOME.equals(itemId) && homeSliver) {
+            View strip = new View(this);
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(Color.argb(90, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor)));
+            bg.setStroke(dp(1), accentColor);
+            bg.setCornerRadius(dp(3));
+            strip.setBackground(bg);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(10), dp(22));
+            lp.setMarginStart(dp(3));
+            lp.setMarginEnd(dp(1));
+            strip.setLayoutParams(lp);
+            return strip;
+        }
+        TextView tv = new TextView(this);
+        String label;
+        if (ModConfig.TB_ITEM_BACK.equals(itemId)) label = "\u25C1";
+        else if (ModConfig.TB_ITEM_HOME.equals(itemId)) label = "\u25CB";
+        else if (ModConfig.TB_ITEM_RECENTS.equals(itemId)) label = "\u2261";
+        else if (ModConfig.TB_ITEM_FINDER.equals(itemId)) label = "\uD83D\uDD0D";
+        else if (ModConfig.TB_ITEM_ALL_APPS.equals(itemId)) label = "\u229E";
+        else label = "Apps";
+
+        tv.setText(label);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, ModConfig.TB_ITEM_APPS.equals(itemId) ? 10.5f : 11f);
+        tv.setTypeface(mTypefaceBold);
+        tv.setTextColor(ModConfig.TB_ITEM_APPS.equals(itemId) ? Color.WHITE : mTextPrimary);
+        tv.setPadding(dp(ModConfig.TB_ITEM_APPS.equals(itemId) ? 10 : 6), dp(3),
+                dp(ModConfig.TB_ITEM_APPS.equals(itemId) ? 10 : 6), dp(3));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(6));
+        bg.setColor(ModConfig.TB_ITEM_APPS.equals(itemId)
+                ? accentColor
+                : (mIsDark ? Color.argb(38, 255, 255, 255) : Color.argb(24, 15, 23, 42)));
+        tv.setBackground(bg);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMarginEnd(dp(3));
+        tv.setLayoutParams(lp);
+        return tv;
+    }
+
+    private View createPreviewStatusChip() {
+        TextView tv = new TextView(this);
+        tv.setText("Status \u00B7 12:00");
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+        tv.setTextColor(mTextSecondary);
+        tv.setPadding(dp(7), dp(3), dp(7), dp(3));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(6));
+        bg.setColor(mIsDark ? Color.argb(26, 255, 255, 255) : Color.argb(16, 15, 23, 42));
+        tv.setBackground(bg);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMarginStart(dp(4));
+        lp.setMarginEnd(dp(3));
+        tv.setLayoutParams(lp);
+        return tv;
     }
 
     private View buildDpiPage(boolean external) {
@@ -2419,6 +3349,113 @@ public class SettingsActivity extends Activity {
         return row;
     }
 
+    private LinearLayout addChoiceRow(
+            LinearLayout card,
+            final String title,
+            String summary,
+            final String key,
+            final String[] options,
+            final int defaultValue,
+            final int accentColor,
+            boolean showDivider) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(mIsCompact ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
+        row.setGravity(mIsCompact ? Gravity.START : Gravity.CENTER_VERTICAL);
+        int padH = dp(18);
+        int padV = dp(14);
+        row.setPadding(padH, padV, padH, padV);
+        applyRowRipple(row);
+
+        LinearLayout textCol = new LinearLayout(this);
+        textCol.setOrientation(LinearLayout.VERTICAL);
+
+        TextView titleTv = new TextView(this);
+        titleTv.setText(title);
+        titleTv.setTextColor(mTextPrimary);
+        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
+        titleTv.setTypeface(mTypefaceMedium);
+        textCol.addView(titleTv);
+
+        TextView sumTv = new TextView(this);
+        sumTv.setText(summary);
+        sumTv.setTextColor(mTextSecondary);
+        sumTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f);
+        LinearLayout.LayoutParams sumLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sumLp.topMargin = dp(3);
+        textCol.addView(sumTv, sumLp);
+
+        LinearLayout.LayoutParams colLp = mIsCompact
+                ? new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                : new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        if (!mIsCompact) {
+            colLp.setMarginEnd(dp(12));
+        }
+        row.addView(textCol, colLp);
+
+        final TextView valuePill = new TextView(this);
+        valuePill.setTextColor(accentColor);
+        valuePill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f);
+        valuePill.setTypeface(mTypefaceBold);
+        valuePill.setPadding(dp(11), dp(6), dp(11), dp(6));
+        valuePill.setSingleLine(true);
+        valuePill.setEllipsize(TextUtils.TruncateAt.END);
+        valuePill.setMaxWidth(dp(mIsCompact ? 280 : 210));
+        GradientDrawable pillBg = new GradientDrawable();
+        pillBg.setColor(Color.argb(mIsDark ? 36 : 22,
+                Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor)));
+        pillBg.setStroke(dp(1), Color.argb(mIsDark ? 72 : 48,
+                Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor)));
+        pillBg.setCornerRadius(dp(99));
+        valuePill.setBackground(pillBg);
+
+        final Runnable updatePill = new Runnable() {
+            @Override
+            public void run() {
+                int idx = clampInt(mPrefs.getInt(key, defaultValue), 0, Math.max(0, options.length - 1));
+                String text = options.length > 0 ? options[idx] : "";
+                valuePill.setText(text + " \u25BE");
+            }
+        };
+        updatePill.run();
+        mPrefSyncUpdaters.add(updatePill);
+
+        LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        if (mIsCompact) {
+            pillLp.topMargin = dp(8);
+        }
+        row.addView(valuePill, pillLp);
+
+        row.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (!row.isEnabled()) return;
+                int currentIdx = clampInt(mPrefs.getInt(key, defaultValue), 0, Math.max(0, options.length - 1));
+                new AlertDialog.Builder(SettingsActivity.this)
+                        .setTitle(title)
+                        .setSingleChoiceItems(options, currentIdx, new DialogInterface.OnClickListener() {
+                            @Override
+                            public void onClick(DialogInterface dialog, int which) {
+                                mPrefs.edit().putInt(key, which).commit();
+                                ModConfig.broadcastChanges(SettingsActivity.this, mPrefs);
+                                syncControlsFromPrefs();
+                                refreshDependentControls();
+                                dialog.dismiss();
+                            }
+                        })
+                        .setNegativeButton("Cancel", null)
+                        .show();
+            }
+        });
+
+        card.addView(row);
+        if (showDivider) {
+            addDivider(card);
+        }
+        return row;
+    }
+
     private boolean readSwitchPref(String key, boolean defaultValue, boolean storeAsInt01) {
         if (storeAsInt01) {
             return mPrefs.getInt(key, defaultValue ? 1 : 0) == 1;
@@ -2494,9 +3531,27 @@ public class SettingsActivity extends Activity {
                 } else if (ModConfig.KEY_INTERNAL_DEX_DPI_SCALE.equals(key)
                         || ModConfig.KEY_EXTERNAL_DEX_DPI_SCALE.equals(key)) {
                     refreshHeroAndDiagnostics();
+                } else if (ModConfig.KEY_APP_DRAWER_COLUMNS.equals(key)
+                        || ModConfig.KEY_APP_DRAWER_ICON_SCALE.equals(key)
+                        || ModConfig.KEY_TASKBAR_HOME_SLIVER_DP.equals(key)
+                        || ModConfig.KEY_EXTERNAL_TASKBAR_HOME_SLIVER_DP.equals(key)) {
+                    syncControlsFromPrefs();
                 }
             }
         };
+        mPrefSyncUpdaters.add(new Runnable() {
+            @Override
+            public void run() {
+                boolean useDef = allowReset && !mPrefs.contains(key);
+                int want = clampInt(mPrefs.getInt(key, clampedDefault), minVal, maxVal);
+                if (sb.getProgress() != want - minVal) {
+                    sb.setProgress(want - minVal);
+                }
+                valTv.setText(useDef
+                        ? ("Default (" + formatSeekBarValue(clampedDefault, signed, unitSuffix) + ")")
+                        : formatSeekBarValue(want, signed, unitSuffix));
+            }
+        });
 
         TextView resetChipRef = null;
         if (allowReset) {
@@ -2533,6 +3588,11 @@ public class SettingsActivity extends Activity {
                     } else if (ModConfig.KEY_INTERNAL_DEX_DPI_SCALE.equals(key)
                             || ModConfig.KEY_EXTERNAL_DEX_DPI_SCALE.equals(key)) {
                         refreshHeroAndDiagnostics();
+                    } else if (ModConfig.KEY_APP_DRAWER_COLUMNS.equals(key)
+                            || ModConfig.KEY_APP_DRAWER_ICON_SCALE.equals(key)
+                            || ModConfig.KEY_TASKBAR_HOME_SLIVER_DP.equals(key)
+                            || ModConfig.KEY_EXTERNAL_TASKBAR_HOME_SLIVER_DP.equals(key)) {
+                        syncControlsFromPrefs();
                     }
                 }
             });

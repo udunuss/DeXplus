@@ -74,6 +74,40 @@ public final class ModConfig {
     public static final String KEY_TASKBAR_HEIGHT_SCALE = "taskbar_height_scale";
     public static final String KEY_STATUS_PANEL_MODE = "status_panel_mode"; // 0 = DeX Panels + Fallback, 1 = System Shade
     public static final String KEY_SHOW_DEX_FINDER_BTN = "show_dex_finder_btn";
+    public static final String KEY_TASKBAR_CUSTOM_LAYOUT_ENABLED = "taskbar_custom_layout_enabled";
+    public static final String KEY_TASKBAR_ALIGNMENT = "taskbar_alignment"; // 0 = Center, 1 = Left
+    public static final String KEY_TASKBAR_LAYOUT_SPEC = "taskbar_layout_spec";
+    public static final String KEY_TASKBAR_HOME_STYLE = "taskbar_home_style"; // 0 = Standard Icon, 1 = Iconless Strip (Show Desktop)
+    public static final String KEY_TASKBAR_HOME_SLIVER_DP = "taskbar_home_sliver_dp"; // 6..36 dp
+    public static final String KEY_CUSTOM_APP_DRAWER = "custom_app_drawer";
+    public static final String KEY_APP_DRAWER_STYLE = "app_drawer_style"; // 0 = Start Menu Popup, 1 = Desktop Full Panel
+    public static final String KEY_APP_DRAWER_COLUMNS = "app_drawer_columns"; // 4..8
+    public static final String KEY_APP_DRAWER_ICON_SCALE = "app_drawer_icon_scale"; // 70..130
+
+    // Modular Taskbar Item IDs & Zones
+    public static final String TB_ITEM_BACK = "back";
+    public static final String TB_ITEM_HOME = "home";
+    public static final String TB_ITEM_RECENTS = "recents";
+    public static final String TB_ITEM_FINDER = "finder";
+    public static final String TB_ITEM_ALL_APPS = "all_apps";
+    public static final String TB_ITEM_APPS = "apps";
+
+    public static final String TB_ZONE_LEFT = "left";
+    public static final String TB_ZONE_MAIN = "main";
+    public static final String TB_ZONE_RIGHT = "right";
+    public static final String TB_ZONE_FAR_RIGHT = "far_right";
+
+    public static final int DEFAULT_TASKBAR_ALIGNMENT = 1; // Left Edge
+    public static final int DEFAULT_TASKBAR_HOME_STYLE = 1; // Iconless Strip (Show Desktop)
+    public static final int DEFAULT_TASKBAR_HOME_SLIVER_DP = 15;
+
+    public static final String DEFAULT_TASKBAR_LAYOUT_SPEC =
+            "[{\"id\":\"all_apps\",\"zone\":\"main\",\"visible\":true},"
+            + "{\"id\":\"finder\",\"zone\":\"main\",\"visible\":true},"
+            + "{\"id\":\"recents\",\"zone\":\"main\",\"visible\":true},"
+            + "{\"id\":\"apps\",\"zone\":\"main\",\"visible\":true},"
+            + "{\"id\":\"back\",\"zone\":\"main\",\"visible\":false},"
+            + "{\"id\":\"home\",\"zone\":\"far_right\",\"visible\":true}]";
 
     // External DeX (Connected Monitors)
     public static final String KEY_EXTERNAL_DEX_DPI_SCALE = "external_dex_dpi_scale";
@@ -82,6 +116,12 @@ public final class ModConfig {
     public static final String KEY_EXTERNAL_TASKBAR_ICON_SCALE = "external_taskbar_icon_scale";
     public static final String KEY_EXTERNAL_TASKBAR_HEIGHT_SCALE = "external_taskbar_height_scale";
     public static final String KEY_EXTERNAL_SHOW_FINDER_BTN = "external_show_finder_btn";
+    public static final String KEY_EXTERNAL_TASKBAR_CUSTOM_LAYOUT_ENABLED = "external_taskbar_custom_layout_enabled";
+    public static final String KEY_EXTERNAL_TASKBAR_ALIGNMENT = "external_taskbar_alignment";
+    public static final String KEY_EXTERNAL_TASKBAR_LAYOUT_SPEC = "external_taskbar_layout_spec";
+    public static final String KEY_EXTERNAL_TASKBAR_HOME_STYLE = "external_taskbar_home_style";
+    public static final String KEY_EXTERNAL_TASKBAR_HOME_SLIVER_DP = "external_taskbar_home_sliver_dp";
+    public static final String KEY_EXTERNAL_CUSTOM_APP_DRAWER = "external_custom_app_drawer";
     public static final String KEY_EXTERNAL_DESKTOP_ENABLED = "external_desktop_enabled";
     public static final String KEY_EXTERNAL_DESKTOP_ICON_SCALE = "external_desktop_icon_scale";
     public static final String KEY_EXTERNAL_DESKTOP_DOUBLE_CLICK = "external_desktop_double_click";
@@ -164,11 +204,26 @@ public final class ModConfig {
         defaults.put(KEY_TASKBAR_HEIGHT_SCALE, 100);
         defaults.put(KEY_STATUS_PANEL_MODE, 0);
         defaults.put(KEY_SHOW_DEX_FINDER_BTN, true);
+        defaults.put(KEY_TASKBAR_CUSTOM_LAYOUT_ENABLED, false);
+        defaults.put(KEY_TASKBAR_ALIGNMENT, DEFAULT_TASKBAR_ALIGNMENT);
+        defaults.put(KEY_TASKBAR_LAYOUT_SPEC, DEFAULT_TASKBAR_LAYOUT_SPEC);
+        defaults.put(KEY_TASKBAR_HOME_STYLE, DEFAULT_TASKBAR_HOME_STYLE);
+        defaults.put(KEY_TASKBAR_HOME_SLIVER_DP, DEFAULT_TASKBAR_HOME_SLIVER_DP);
+        defaults.put(KEY_CUSTOM_APP_DRAWER, false);
+        defaults.put(KEY_APP_DRAWER_STYLE, 0);
+        defaults.put(KEY_APP_DRAWER_COLUMNS, 5);
+        defaults.put(KEY_APP_DRAWER_ICON_SCALE, 100);
 
         defaults.put(KEY_EXTERNAL_DEX_DPI_SCALE, DPI_SCALE_DEFAULT);
         defaults.put(KEY_EXTERNAL_TASKBAR_ICON_SCALE, 100);
         defaults.put(KEY_EXTERNAL_TASKBAR_HEIGHT_SCALE, 100);
         defaults.put(KEY_EXTERNAL_SHOW_FINDER_BTN, true);
+        defaults.put(KEY_EXTERNAL_TASKBAR_CUSTOM_LAYOUT_ENABLED, false);
+        defaults.put(KEY_EXTERNAL_TASKBAR_ALIGNMENT, DEFAULT_TASKBAR_ALIGNMENT);
+        defaults.put(KEY_EXTERNAL_TASKBAR_LAYOUT_SPEC, DEFAULT_TASKBAR_LAYOUT_SPEC);
+        defaults.put(KEY_EXTERNAL_TASKBAR_HOME_STYLE, DEFAULT_TASKBAR_HOME_STYLE);
+        defaults.put(KEY_EXTERNAL_TASKBAR_HOME_SLIVER_DP, DEFAULT_TASKBAR_HOME_SLIVER_DP);
+        defaults.put(KEY_EXTERNAL_CUSTOM_APP_DRAWER, false);
         defaults.put(KEY_EXTERNAL_DESKTOP_ENABLED, false);
         defaults.put(KEY_EXTERNAL_DESKTOP_ICON_SCALE, 100);
         defaults.put(KEY_EXTERNAL_DESKTOP_DOUBLE_CLICK, true);
@@ -705,6 +760,123 @@ public final class ModConfig {
             }
         }
         return false;
+    }
+
+    /** Single modular item entry on the customizable DeX taskbar. */
+    public static final class TaskbarItemSpec {
+        public final String id;
+        public String zone;
+        public boolean visible;
+
+        public TaskbarItemSpec(String id, String zone, boolean visible) {
+            this.id = id;
+            this.zone = sanitizeTaskbarZone(zone, id);
+            this.visible = TB_ITEM_APPS.equals(id) || visible;
+        }
+    }
+
+    public static String sanitizeTaskbarZone(String rawZone, String itemId) {
+        if (TB_ITEM_APPS.equals(itemId)) {
+            return TB_ZONE_MAIN;
+        }
+        if (TB_ZONE_LEFT.equals(rawZone)
+                || TB_ZONE_MAIN.equals(rawZone)
+                || TB_ZONE_RIGHT.equals(rawZone)
+                || TB_ZONE_FAR_RIGHT.equals(rawZone)) {
+            return rawZone;
+        }
+        if (TB_ITEM_BACK.equals(itemId) || TB_ITEM_HOME.equals(itemId) || TB_ITEM_RECENTS.equals(itemId)) {
+            return TB_ZONE_LEFT;
+        }
+        return TB_ZONE_MAIN;
+    }
+
+    public static boolean isKnownTaskbarItem(String id) {
+        return TB_ITEM_BACK.equals(id)
+                || TB_ITEM_HOME.equals(id)
+                || TB_ITEM_RECENTS.equals(id)
+                || TB_ITEM_FINDER.equals(id)
+                || TB_ITEM_ALL_APPS.equals(id)
+                || TB_ITEM_APPS.equals(id);
+    }
+
+    public static String taskbarItemLabel(String id) {
+        if (TB_ITEM_BACK.equals(id)) return "Back Button";
+        if (TB_ITEM_HOME.equals(id)) return "Home / Show Desktop";
+        if (TB_ITEM_RECENTS.equals(id)) return "Recents Button";
+        if (TB_ITEM_FINDER.equals(id)) return "Finder (Search)";
+        if (TB_ITEM_ALL_APPS.equals(id)) return "App Drawer";
+        if (TB_ITEM_APPS.equals(id)) return "Pinned & Running Apps";
+        return id != null ? id : "";
+    }
+
+    public static String taskbarZoneLabel(String zone) {
+        if (TB_ZONE_LEFT.equals(zone)) return "Left Edge";
+        if (TB_ZONE_MAIN.equals(zone)) return "Main Bar";
+        if (TB_ZONE_RIGHT.equals(zone)) return "Right (Before Status)";
+        if (TB_ZONE_FAR_RIGHT.equals(zone)) return "Far Right (After Status)";
+        return "Main Bar";
+    }
+
+    /** Parses the stored JSON taskbar layout spec, ensuring every known item appears once. */
+    public static List<TaskbarItemSpec> parseTaskbarLayout(String raw, boolean legacyShowFinder) {
+        boolean isDefault = (raw == null || raw.trim().isEmpty());
+        String source = isDefault ? DEFAULT_TASKBAR_LAYOUT_SPEC : raw.trim();
+        List<TaskbarItemSpec> out = new ArrayList<TaskbarItemSpec>();
+        Set<String> seen = new HashSet<String>();
+        try {
+            JSONArray arr = new JSONArray(source);
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject obj = arr.optJSONObject(i);
+                if (obj == null) continue;
+                String id = obj.optString("id", "");
+                if (!isKnownTaskbarItem(id) || !seen.add(id)) continue;
+                String zone = obj.optString("zone", TB_ZONE_MAIN);
+                boolean visible = obj.optBoolean("visible", true);
+                if (isDefault && TB_ITEM_FINDER.equals(id) && !legacyShowFinder) {
+                    visible = false;
+                }
+                out.add(new TaskbarItemSpec(id, zone, visible));
+            }
+        } catch (Throwable ignored) {}
+
+        // Ensure all 6 items are always present in deterministic fallback order.
+        String[][] fallback = new String[][]{
+                {TB_ITEM_ALL_APPS, TB_ZONE_MAIN, "1"},
+                {TB_ITEM_FINDER, TB_ZONE_MAIN, "1"},
+                {TB_ITEM_RECENTS, TB_ZONE_MAIN, "1"},
+                {TB_ITEM_APPS, TB_ZONE_MAIN, "1"},
+                {TB_ITEM_BACK, TB_ZONE_MAIN, "0"},
+                {TB_ITEM_HOME, TB_ZONE_FAR_RIGHT, "1"}
+        };
+        for (int i = 0; i < fallback.length; i++) {
+            String id = fallback[i][0];
+            if (seen.add(id)) {
+                boolean vis = "1".equals(fallback[i][2]) && (!TB_ITEM_FINDER.equals(id) || legacyShowFinder);
+                out.add(new TaskbarItemSpec(id, fallback[i][1], vis));
+            }
+        }
+        return out;
+    }
+
+    /** Serializes a modular taskbar layout list into JSON for ModConfig storage. */
+    public static String serializeTaskbarLayout(List<TaskbarItemSpec> items) {
+        JSONArray arr = new JSONArray();
+        Set<String> seen = new HashSet<String>();
+        if (items != null) {
+            for (int i = 0; i < items.size(); i++) {
+                TaskbarItemSpec item = items.get(i);
+                if (item == null || !isKnownTaskbarItem(item.id) || !seen.add(item.id)) continue;
+                try {
+                    JSONObject obj = new JSONObject();
+                    obj.put("id", item.id);
+                    obj.put("zone", sanitizeTaskbarZone(item.zone, item.id));
+                    obj.put("visible", TB_ITEM_APPS.equals(item.id) || item.visible);
+                    arr.put(obj);
+                } catch (Throwable ignored) {}
+            }
+        }
+        return arr.toString();
     }
 
     /** Custom file template entry shown inside the Desktop "New" submenu. */
