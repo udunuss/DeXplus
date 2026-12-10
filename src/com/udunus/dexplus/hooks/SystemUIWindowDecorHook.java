@@ -158,7 +158,18 @@ public final class SystemUIWindowDecorHook {
             Collections.synchronizedMap(new WeakHashMap<View, OriginalAppInfoButton>());
 
     private static final ThreadLocal<Boolean> PIN_STAMPING = new ThreadLocal<Boolean>();
-    private static final ThreadLocal<Boolean> DROP_STATUS_INSET = new ThreadLocal<Boolean>();
+    private static final ThreadLocal<int[]> DROP_STATUS_INSET_DEPTH = new ThreadLocal<int[]>() {
+        @Override
+        protected int[] initialValue() {
+            return new int[1];
+        }
+    };
+    private static final ThreadLocal<long[]> DROP_STATUS_INSET_STACK = new ThreadLocal<long[]>() {
+        @Override
+        protected long[] initialValue() {
+            return new long[2];
+        }
+    };
     private static final ThreadLocal<Boolean> SKIP_PIN_STAMP_THREAD = new ThreadLocal<Boolean>() {
         @Override
         protected Boolean initialValue() {
@@ -1492,6 +1503,16 @@ public final class SystemUIWindowDecorHook {
             XposedBridge.log(TAG + ": could not hook typing bounds: " + error);
         }
         try {
+            Class<?> desktopIme = Class.forName(
+                    "com.android.wm.shell.desktopmode.DesktopImeHandler", false, loader);
+            for (Method method : desktopIme.getDeclaredMethods()) {
+                if ("onImeStartPositioning".equals(method.getName())) {
+                    XposedBridge.hookMethod(method, MARK_TYPING_INSET);
+                    hooked++;
+                }
+            }
+        } catch (Throwable ignored) {}
+        try {
             Class<?> ime = Class.forName(
                     "com.android.wm.shell.freeform.ime.FreeformImeController", false, loader);
             for (Method method : ime.getDeclaredMethods()) {
@@ -1500,6 +1521,10 @@ public final class SystemUIWindowDecorHook {
                     hooked++;
                 }
             }
+        } catch (Throwable error) {
+            XposedBridge.log(TAG + ": could not hook typing offset: " + error);
+        }
+        try {
             Class<?> layout = Class.forName(
                     "com.android.wm.shell.common.DisplayLayout", false, loader);
             for (Method method : layout.getDeclaredMethods()) {
@@ -1510,7 +1535,7 @@ public final class SystemUIWindowDecorHook {
                 }
             }
         } catch (Throwable error) {
-            XposedBridge.log(TAG + ": could not hook typing offset: " + error);
+            XposedBridge.log(TAG + ": could not hook display stable bounds: " + error);
         }
         try {
             Class<?> insets = Class.forName("android.view.InsetsState", false, loader);
@@ -1542,7 +1567,9 @@ public final class SystemUIWindowDecorHook {
             idObj = field(displayLayout, "displayId");
         }
         if (idObj instanceof Integer) {
-            return ((Integer) idObj).intValue() == Display.DEFAULT_DISPLAY;
+            int id = ((Integer) idObj).intValue();
+            // Treat DEFAULT_DISPLAY (0) and uninitialized (-1) as built-in; only skip external (> 0).
+            return id <= Display.DEFAULT_DISPLAY;
         }
         return true;
     }
@@ -1550,7 +1577,7 @@ public final class SystemUIWindowDecorHook {
     private static final XC_MethodHook CLEAR_DESKTOP_TOP = new XC_MethodHook() {
         @Override
         protected void afterHookedMethod(MethodHookParam param) {
-            if (!collapseStatus || param.args == null || param.args.length == 0
+            if (!statusCollapsedNow() || param.args == null || param.args.length == 0
                     || !isBuiltInDisplayLayout(param.thisObject)) {
                 return;
             }
@@ -1561,7 +1588,7 @@ public final class SystemUIWindowDecorHook {
     private static final XC_MethodHook CLEAR_DESKTOP_TYPED_TOP = new XC_MethodHook() {
         @Override
         protected void afterHookedMethod(MethodHookParam param) {
-            if (!collapseStatus || param.args == null || param.args.length < 2
+            if (!statusCollapsedNow() || param.args == null || param.args.length < 2
                     || !isBuiltInDisplayLayout(param.thisObject)) {
                 return;
             }
@@ -1576,23 +1603,45 @@ public final class SystemUIWindowDecorHook {
     private static final XC_MethodHook MARK_TYPING_INSET = new XC_MethodHook() {
         @Override
         protected void beforeHookedMethod(MethodHookParam param) {
-            if (!statusCollapsedNow()) {
-                return;
+            boolean push = statusCollapsedNow();
+            if (push && param.args != null && param.args.length > 0 && param.args[0] instanceof Integer) {
+                if (((Integer) param.args[0]).intValue() > Display.DEFAULT_DISPLAY) {
+                    push = false;
+                }
             }
-            DROP_STATUS_INSET.set(Boolean.TRUE);
+            long[] stack = DROP_STATUS_INSET_STACK.get();
+            stack[1] = (stack[1] << 1) | (push ? 1L : 0L);
+            stack[0]++;
+            if (push) {
+                DROP_STATUS_INSET_DEPTH.get()[0]++;
+            }
         }
 
         @Override
         protected void afterHookedMethod(MethodHookParam param) {
-            DROP_STATUS_INSET.remove();
+            long[] stack = DROP_STATUS_INSET_STACK.get();
+            if (stack[0] <= 0L) {
+                return;
+            }
+            boolean pushed = (stack[1] & 1L) != 0L;
+            stack[1] >>>= 1;
+            stack[0]--;
+            if (pushed) {
+                int[] depth = DROP_STATUS_INSET_DEPTH.get();
+                if (depth[0] > 0) {
+                    depth[0]--;
+                }
+            }
         }
     };
 
     private static final XC_MethodHook CLEAR_TYPING_TOP = new XC_MethodHook() {
         @Override
         protected void afterHookedMethod(MethodHookParam param) {
-            if (!collapseStatus
-                    || !Boolean.TRUE.equals(DROP_STATUS_INSET.get())
+            // Clear the hidden status-bar top inset for ALL built-in DisplayLayout.getStableBounds(Rect)
+            // callers (including DesktopImeHandler.onImeStartPositioning, FreeformImeController,
+            // DesktopModeUtils, tiling, and drag bounds) while leaving external displays untouched.
+            if (!statusCollapsedNow()
                     || param.args == null || param.args.length == 0
                     || !isBuiltInDisplayLayout(param.thisObject)) {
                 return;
@@ -1638,7 +1687,7 @@ public final class SystemUIWindowDecorHook {
     private static final XC_MethodHook STRIP_STATUS_FROM_IME = new XC_MethodHook() {
         @Override
         protected void beforeHookedMethod(MethodHookParam param) {
-            if (!Boolean.TRUE.equals(DROP_STATUS_INSET.get()) || param.args == null) {
+            if (DROP_STATUS_INSET_DEPTH.get()[0] <= 0 || param.args == null) {
                 return;
             }
             int statusMask = WindowInsets.Type.statusBars();

@@ -158,7 +158,11 @@ On Termux, if `d8` is not installed, set `R8_JAR` to an `r8.jar` path; `build.sh
 
 ## Version
 
-`1.3.3-dex` (`versionCode` 10303)
+`1.3.4-dex` (`versionCode` 10304)
+
+### Highlights in `1.3.4-dex`
+
+- **On-Screen Keyboard Window Slide-Down Regression Fix (`v1.3.2` regression):** Fixed a regression introduced in `v1.3.2` where opening the docked on-screen keyboard pushed fullscreen and maximized windows downward by the hidden status-bar height. Removed the `DROP_STATUS_INSET` gate from `CLEAR_TYPING_TOP` on built-in `DisplayLayout.getStableBounds(Rect)` so `DesktopImeHandler.onImeStartPositioning` (along with tiling and drag-area bounds) sees `top = 0` while the status bar is collapsed, while keeping external displays untouched. Also hooked `DesktopImeHandler.onImeStartPositioning` with a nested-safe `ThreadLocal` depth stack scoped to Display `0`.
 
 ### Highlights in `1.3.3-dex`
 
