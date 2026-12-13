@@ -40,7 +40,6 @@ import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
-import android.hardware.display.DisplayManager;
 import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import android.os.Bundle;
@@ -193,6 +192,7 @@ public final class LauncherCustomDesktopHook {
         hookInternalDexTransition(cl);
         hookAddToHomeRedirection(cl);
         hookHomeAndDragSupport(cl);
+        LauncherRecentsHook.install(cl);
 
         LauncherDexTaskbarHook.setDexStateListener(new Runnable() {
             @Override
@@ -381,15 +381,7 @@ public final class LauncherCustomDesktopHook {
                             if (local != null) {
                                 desktop.recordPointerLocation(local[0], local[1]);
                             }
-                            if (ClassicDexDesktopView.isSecondaryButtonEvent(ev)
-                                    || (desktop.isConsumingSecondaryClick() && (ev.getButtonState() & MotionEvent.BUTTON_SECONDARY) == 0
-                                    && (ev.getActionMasked() == MotionEvent.ACTION_UP || ev.getActionMasked() == MotionEvent.ACTION_CANCEL))) {
-                                if (ClassicDexDesktopView.isSecondaryButtonEvent(ev) && local != null) {
-                                    desktop.markConsumingSecondaryClick(ev.getActionMasked() == MotionEvent.ACTION_DOWN);
-                                    desktop.handleSecondaryMenuAt(local[0], local[1]);
-                                } else {
-                                    desktop.markConsumingSecondaryClick(false);
-                                }
+                            if (desktop.consumeSecondaryTouch(ev)) {
                                 param.setResult(Boolean.TRUE);
                             }
                         } catch (Throwable ignored) {}
@@ -642,40 +634,6 @@ public final class LauncherCustomDesktopHook {
         }
     }
 
-    private static int computePeerDesktopNaturalCols(Context ctx, boolean peerIsBuiltIn) {
-        try {
-            DisplayManager dmgr = (DisplayManager) ctx.getSystemService(Context.DISPLAY_SERVICE);
-            if (dmgr == null) return -1;
-            Display target = null;
-            if (peerIsBuiltIn) {
-                target = dmgr.getDisplay(Display.DEFAULT_DISPLAY);
-            } else {
-                Display[] displays = dmgr.getDisplays();
-                if (displays != null) {
-                    for (Display d : displays) {
-                        if (d != null && d.getDisplayId() != Display.DEFAULT_DISPLAY) {
-                            target = d;
-                            break;
-                        }
-                    }
-                }
-            }
-            if (target == null) return -1;
-            DisplayMetrics peerDm = new DisplayMetrics();
-            target.getRealMetrics(peerDm);
-            int cachedW = peerIsBuiltIn ? sLastViewWidth : sLastExternalViewWidth;
-            int peerW = cachedW > 0 ? cachedW : peerDm.widthPixels;
-            if (peerW <= 0) return -1;
-            String peerScaleKey = peerIsBuiltIn
-                    ? ModConfig.KEY_DESKTOP_ICON_SCALE
-                    : ModConfig.KEY_EXTERNAL_DESKTOP_ICON_SCALE;
-            int peerScale = Math.max(65, Math.min(150, ModConfig.getInt(ctx, peerScaleKey, 100)));
-            return ModConfig.computeDesktopNaturalCols(peerW, peerDm.density, peerScale);
-        } catch (Throwable ignored) {
-            return -1;
-        }
-    }
-
     private static DesktopGridMetrics computeDesktopGridMetrics(Context ctx, int widthHint, int heightHint) {
         DisplayMetrics dm = ctx.getResources().getDisplayMetrics();
         boolean builtIn = LauncherDexTaskbarHook.isBuiltInDisplay(ctx);
@@ -691,21 +649,23 @@ public final class LauncherCustomDesktopHook {
 
         int availW = Math.max(dpToPx(ctx, 200), totalW - padLeft - padRight);
         int availH = Math.max(dpToPx(ctx, 180), totalH - padTop - padBottom);
+        ModConfig.SharedDesktopGrid shared = ModConfig.sharedDesktopGrid(ctx, null);
         String scaleKey = builtIn ? ModConfig.KEY_DESKTOP_ICON_SCALE : ModConfig.KEY_EXTERNAL_DESKTOP_ICON_SCALE;
-        int iconScale = Math.max(50, Math.min(150, ModConfig.getInt(ctx, scaleKey, 100)));
-
-        int cols = ModConfig.computeDesktopNaturalCols(totalW, dm.density, iconScale);
-        if (ModConfig.isSharedFileBasedDesktopFolder(ctx)) {
-            int peerCols = computePeerDesktopNaturalCols(ctx, !builtIn);
-            if (peerCols > cols) {
-                cols = peerCols;
-            }
-        }
-        int cellSize = Math.max(dpToPx(ctx, 32), availW / cols);
-        int rows = Math.max(2, availH / Math.max(1, cellSize));
-        int cellW = cellSize;
-        int cellH = cellSize;
+        int iconScale = shared != null ? shared.iconScale : ModConfig.getInt(ctx, scaleKey, 100);
+        int naturalCols = ModConfig.computeDesktopNaturalCols(totalW, dm.density, iconScale);
+        int cellSize = Math.max(dpToPx(ctx, 32), availW / naturalCols);
+        int cols = shared != null ? shared.columns : naturalCols;
+        int rows = shared != null ? shared.rows : Math.max(2, availH / Math.max(1, cellSize));
+        // Share slot indices, not pixel sizes. Use both available dimensions so
+        // the last row and last column reach the same edges on either display.
+        int cellW = shared != null ? Math.max(1, availW / cols) : cellSize;
+        int cellH = shared != null ? Math.max(1, availH / rows) : cellSize;
         int iconSizePx = Math.max(dpToPx(ctx, 16), Math.round(cellSize * 0.52f));
+        if (shared != null) {
+            // Leave space for two label lines when this display has tighter cells.
+            int fit = Math.min(Math.round(cellW * 0.88f), Math.round(cellH * 0.65f));
+            iconSizePx = Math.min(iconSizePx, Math.max(1, fit));
+        }
         return new DesktopGridMetrics(cols, rows, padLeft, padTop, padRight, padBottom, cellW, cellH, iconSizePx);
     }
 
@@ -1076,6 +1036,7 @@ public final class LauncherCustomDesktopHook {
         private float mLastTouchX = 200f;
         private float mLastTouchY = 200f;
         private boolean mConsumingSecondaryClick = false;
+        private PopupWindow mDesktopMenu;
         private long mLastSecondaryMenuTime = 0L;
         private int mCurrentCols = 12;
         private int mCurrentRows = 7;
@@ -1408,12 +1369,24 @@ public final class LauncherCustomDesktopHook {
             mLastTouchY = localY;
         }
 
-        boolean isConsumingSecondaryClick() {
-            return mConsumingSecondaryClick;
-        }
-
-        void markConsumingSecondaryClick(boolean consuming) {
-            mConsumingSecondaryClick = consuming;
+        // HomeView and the desktop can both dispatch a mouse gesture. Only DOWN
+        // opens the menu. MOVE retains BUTTON_SECONDARY for the entire drag.
+        private boolean consumeSecondaryTouch(MotionEvent event) {
+            int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                mConsumingSecondaryClick = isSecondaryButtonEvent(event);
+                if (!mConsumingSecondaryClick) return false;
+                mMarqueeCandidate = false;
+                mMarqueeActive = false;
+                mMarqueeOverlay.clear();
+                handleSecondaryMenuAtLastTouch();
+                return true;
+            }
+            if (!mConsumingSecondaryClick) return false;
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                mConsumingSecondaryClick = false;
+            }
+            return true;
         }
 
         void handleSecondaryMenuAtLastTouch() {
@@ -1461,6 +1434,7 @@ public final class LauncherCustomDesktopHook {
 
         @Override
         protected void onDetachedFromWindow() {
+            if (mDesktopMenu != null) mDesktopMenu.dismiss();
             finishInlineRename(false);
             unregisterDesktopCommandReceiver(getContext());
             stopFileObserver();
@@ -1560,6 +1534,9 @@ public final class LauncherCustomDesktopHook {
                     sLastExternalViewHeight = h;
                 }
                 rebuildGridAsync();
+                if (oldw > 0 && oldh > 0 && isFileBasedDesktop(getContext())) {
+                    notifyPeerDesktopsForSharedFolder(getContext(), getDesktopDirectory(getContext()));
+                }
             }
         }
 
@@ -1608,15 +1585,9 @@ public final class LauncherCustomDesktopHook {
                         p.requestDisallowInterceptTouchEvent(true);
                         p = p.getParent();
                     }
-                    if (isSecondaryButtonEvent(ev)) {
-                        mConsumingSecondaryClick = true;
-                        mMarqueeCandidate = false;
-                        mMarqueeActive = false;
-                        mMarqueeOverlay.clear();
-                        handleSecondaryMenuAt(ev.getX(), ev.getY());
-                        return true;
-                    }
-                    mConsumingSecondaryClick = false;
+                }
+                if (consumeSecondaryTouch(ev)) return true;
+                if (action == MotionEvent.ACTION_DOWN) {
                     mMarqueeActive = false;
                     View hit = findCellAt(ev.getX(), ev.getY());
                     if (hit == null) {
@@ -1627,11 +1598,6 @@ public final class LauncherCustomDesktopHook {
                     } else {
                         mMarqueeCandidate = false;
                     }
-                } else if (mConsumingSecondaryClick) {
-                    if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-                        mConsumingSecondaryClick = false;
-                    }
-                    return true;
                 } else if (action == MotionEvent.ACTION_MOVE) {
                     if (mMarqueeCandidate && !mMarqueeActive) {
                         float dx = ev.getX() - mMarqueeDownX;
@@ -1951,7 +1917,8 @@ public final class LauncherCustomDesktopHook {
             float cellW = mCurrentCellW > 0 ? mCurrentCellW : (availW / (float) cols);
             float cellH = mCurrentCellH > 0 ? mCurrentCellH : (availH / (float) Math.max(1, mCurrentRows));
             int col = Math.max(0, Math.min(cols - 1, (int) ((gx - padL) / Math.max(1f, cellW))));
-            int row = Math.max(0, (int) ((gy - padT) / Math.max(1f, cellH)));
+            int lastRow = Math.max(0, mGridLayout.getRowCount() - 1);
+            int row = Math.max(0, Math.min(lastRow, (int) ((gy - padT) / Math.max(1f, cellH))));
             return new int[]{col, row};
         }
 
@@ -2529,7 +2496,7 @@ public final class LauncherCustomDesktopHook {
             float desiredSp = Math.max(8.5f, Math.min(13.5f, 11.8f * (iconSizePx / baseIconPx)));
             float desiredPx = TypedValue.applyDimension(
                     TypedValue.COMPLEX_UNIT_SP, desiredSp, context.getResources().getDisplayMetrics());
-            int availLabelH = Math.max(dpToPx(context, 12), cellDim - padTop - iconSizePx - iconGap - padBottom);
+            int availLabelH = Math.max(dpToPx(context, 12), lp.height - padTop - iconSizePx - iconGap - padBottom);
             float maxTextPx = availLabelH / 2.35f;
             float finalTextPx = Math.max(dpToPx(context, 7), Math.min(desiredPx, maxTextPx));
             labelView.setTextSize(TypedValue.COMPLEX_UNIT_PX, finalTextPx);
@@ -4261,9 +4228,11 @@ public final class LauncherCustomDesktopHook {
             final PopupWindow mainPopup = buildDesktopMenuPopup(
                     context, anchor, items, true, null, subHolder);
             if (mainPopup == null) return;
+            if (mDesktopMenu != null) mDesktopMenu.dismiss();
             mainPopup.setOnDismissListener(new PopupWindow.OnDismissListener() {
                 @Override
                 public void onDismiss() {
+                    if (mDesktopMenu == mainPopup) mDesktopMenu = null;
                     if (subHolder[0] != null) {
                         try {
                             subHolder[0].dismiss();
@@ -4282,6 +4251,7 @@ public final class LauncherCustomDesktopHook {
             int posY = Math.max(margin, Math.min(anchorLoc[1], maxY));
             try {
                 mainPopup.showAtLocation(anchor, Gravity.NO_GRAVITY, posX, posY);
+                mDesktopMenu = mainPopup;
             } catch (Throwable t) {
                 XposedBridge.log(ModConfig.TAG + ": showDesktopContextMenu error: " + t);
             }
@@ -6792,8 +6762,12 @@ public final class LauncherCustomDesktopHook {
                 placements.put(occupantKey, findFirstFreeSlot(occupied, cols, rows));
             }
         }
-        placements.put(draggedKey, new int[]{clampedCol, targetRow});
-        saveShortcutPositions(context, placements);
+        // The visible map can contain temporary placements for columns that
+        // only fit on the other screen. Commit just the moved and swapped icons.
+        Map<String, int[]> saved = loadShortcutPositions(context);
+        if (occupantKey != null) saved.put(occupantKey, placements.get(occupantKey));
+        saved.put(draggedKey, new int[]{clampedCol, targetRow});
+        saveShortcutPositions(context, saved);
     }
 
     private static void moveMultipleSlots(Context context, List<String> draggedKeys, int rawDCol, int rawDRow) {
@@ -6851,9 +6825,8 @@ public final class LauncherCustomDesktopHook {
             }
         }
 
-        for (Map.Entry<String, int[]> e : newDraggedPositions.entrySet()) {
-            placements.put(e.getKey(), e.getValue());
-        }
+        Map<String, int[]> saved = loadShortcutPositions(context);
+        saved.putAll(newDraggedPositions);
 
         int vacIdx = 0;
         for (String dk : displacedKeys) {
@@ -6870,10 +6843,10 @@ public final class LauncherCustomDesktopHook {
                 relocated = findFirstFreeSlot(occupied, cols, rows);
                 occupied.add(relocated[0] + "," + relocated[1]);
             }
-            placements.put(dk, relocated);
+            saved.put(dk, relocated);
         }
 
-        saveShortcutPositions(context, placements);
+        saveShortcutPositions(context, saved);
     }
 
     private static void resetDesktopShortcuts(Context context) {

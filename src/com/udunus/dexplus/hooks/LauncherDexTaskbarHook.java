@@ -238,7 +238,6 @@ public final class LauncherDexTaskbarHook {
     private static volatile int heightScalePercent = 100;
     private static volatile float scaleFactor = 1f;
     private static volatile float heightScaleFactor = 1f;
-    private static volatile int externalScalePercent = SCALE_DEFAULT;
     private static volatile int externalHeightScalePercent = 100;
     private static volatile float externalScaleFactor = 1f;
     private static volatile float externalHeightScaleFactor = 1f;
@@ -523,6 +522,14 @@ public final class LauncherDexTaskbarHook {
         }
     }
 
+    private static void refreshDesktopGrids() {
+        Runnable refresh = dexStateListener;
+        if (refresh != null) {
+            MAIN_HANDLER.removeCallbacks(refresh);
+            MAIN_HANDLER.postDelayed(refresh, 200L);
+        }
+    }
+
     private static void registerDisplayListener(Context context) {
         if (displayListenerRegistered || context == null) {
             return;
@@ -538,6 +545,7 @@ public final class LauncherDexTaskbarHook {
                         @Override
                         public void onDisplayAdded(int displayId) {
                             BUILT_IN_DISPLAY_CACHE.remove(Integer.valueOf(displayId));
+                            refreshDesktopGrids();
                         }
 
                         @Override
@@ -547,6 +555,7 @@ public final class LauncherDexTaskbarHook {
                                 HOME_UI_COMPONENTS.remove(displayId);
                             }
                             LauncherStartMenuOverlay.dismissForDisplay(displayId);
+                            refreshDesktopGrids();
                         }
 
                         @Override
@@ -1014,14 +1023,8 @@ public final class LauncherDexTaskbarHook {
                 if (!taskbarModsOn()) {
                     return;
                 }
-            } else {
-                if (cls == 2) {
-                    return;
-                }
-                float extScale = isBarHeight ? externalHeightScaleFactor : externalScaleFactor;
-                if (Math.abs(extScale - 1f) < 0.005f) {
-                    return;
-                }
+            } else if (cls == 2) {
+                return;
             }
             if (DEPTH.get()[0] <= 0 && DEX_UI_DEPTH.get()[0] <= 0) {
                 if (cls < 0 || (cls == 0 && !calledFromDexUi())) {
@@ -1043,8 +1046,17 @@ public final class LauncherDexTaskbarHook {
                     px = Math.round(dp * density * effectiveScale);
                 }
             } else {
+                // Samsung divides the resource pixels by density and truncates.
+                // Read the original pixels so apps and the taskbar follow the same
+                // effective display DPI, then apply only the user's extra scale.
+                int basePx;
+                try {
+                    basePx = ctx.getResources().getDimensionPixelSize(resId);
+                } catch (Throwable ignored) {
+                    return;
+                }
                 float effectiveScale = isBarHeight ? externalHeightScaleFactor : externalScaleFactor;
-                px = Math.max(1, Math.round(dp * effectiveScale));
+                px = Math.max(1, Math.round(basePx * effectiveScale));
             }
             if (px == dp) {
                 return;
@@ -1191,7 +1203,6 @@ public final class LauncherDexTaskbarHook {
             heightScalePercent = heightScale;
             scaleFactor = scale / 100f;
             heightScaleFactor = heightScale / 100f;
-            externalScalePercent = extScale;
             externalHeightScalePercent = extHeightScale;
             externalScaleFactor = extScale / 100f;
             externalHeightScaleFactor = extHeightScale / 100f;

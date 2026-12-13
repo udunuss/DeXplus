@@ -96,6 +96,8 @@ public final class SystemUIWindowDecorHook {
     private static final int IDX_APP_ICON = 7;
     private static final int IDX_OPEN_MENU_BUTTON = 8;
     private static final int IDX_CLOSE_WINDOW = 9;
+    private static final int IDX_SNAP_LEFT = 10;
+    private static final int IDX_SNAP_RIGHT = 11;
 
     private static final String[] SYSUI_ID_NAMES = {
             "maximize_window",
@@ -107,11 +109,11 @@ public final class SystemUIWindowDecorHook {
             "minimize_window",
             "application_icon",
             "open_menu_button",
-            "close_window"
+            "close_window", "snap_left", "snap_right"
     };
     private static final int[] SYSUI_ID_FALLBACKS = {
             0x7e0a075d, 0x7e0a0e72, 0x7e0a0e73, 0x7e0a0505, 0x7e0a0491,
-            0x7e0a0a8e, 0x7e0a07bb, 0x7e0a0131, 0x7e0a093e, 0x7e0a02e9
+            0x7e0a0a8e, 0x7e0a07bb, 0x7e0a0131, 0x7e0a093e, 0x7e0a02e9, 0x7e0a0cb4, 0x7e0a0cb5
     };
     private static volatile int[] cachedSysUiIds;
     private static final String PIN_TAG = "internaldex.pin";
@@ -137,7 +139,7 @@ public final class SystemUIWindowDecorHook {
     private static final Object WAKE_LOCK_GUARD = new Object();
     private static PowerManager.WakeLock keepAwakeWakeLock;
     private static volatile boolean screenOffReceiverRegistered;
-    private static final ConcurrentHashMap<Integer, TaskChrome> TASK_CHROME =
+    static final ConcurrentHashMap<Integer, TaskChrome> TASK_CHROME =
             new ConcurrentHashMap<Integer, TaskChrome>();
     private static final ConcurrentHashMap<Object, TaskChrome> SURFACE_TO_TASK =
             new ConcurrentHashMap<Object, TaskChrome>();
@@ -337,6 +339,7 @@ public final class SystemUIWindowDecorHook {
         hookDesktopStableBounds(lpparam.classLoader);
         hookTypingStatusInset(lpparam.classLoader);
         hookDesktopDrop(lpparam.classLoader);
+        DesktopSnap.install(lpparam.classLoader);
         hookDesktopDragOverlaySuppression(lpparam.classLoader);
         hookCaptionButtons(lpparam.classLoader);
         hookWindowPin(lpparam.classLoader);
@@ -838,7 +841,7 @@ public final class SystemUIWindowDecorHook {
         return null;
     }
 
-    private static Rect taskBounds(Object task) {
+    static Rect taskBounds(Object task) {
         if (task == null) {
             return null;
         }
@@ -860,7 +863,7 @@ public final class SystemUIWindowDecorHook {
         }
     }
 
-    private static int cachedWindowingMode(Object task) {
+    static int cachedWindowingMode(Object task) {
         if (task == null) {
             return -1;
         }
@@ -1915,12 +1918,6 @@ public final class SystemUIWindowDecorHook {
         }
     }
 
-    /**
-     * A maximized window should leave maximize once the pointer travels past the
-     * touch slop, then keep following the pointer as a floating window. Hiding the
-     * status bar makes the shell skip that path, and the shell also requires the
-     * drag to move downward. This restores the desktop gesture in any direction.
-     */
     private static final ThreadLocal<Boolean> CLEARED_STATUS_HIDE = new ThreadLocal<Boolean>();
 
     /**
@@ -1963,7 +1960,11 @@ public final class SystemUIWindowDecorHook {
                 if (Math.hypot(dx, dy) <= slop) {
                     return;
                 }
-                down.set((int) event.getRawX(), (int) event.getRawY() - slop - 2);
+                // Samsung compares rawY - down.y against down.y itself. Using
+                // rawY - slop as the origin only works near the screen edge.
+                // Once the real drag passes slop, put the comparison origin
+                // above the display. The restore animation uses the real event.
+                down.y = -slop - 2;
             } catch (Throwable ignored) {}
         }
 
@@ -3420,6 +3421,7 @@ public final class SystemUIWindowDecorHook {
                 View removeBtn = findSysUiView(menu, IDX_REMOVE_FROM_WORKSPACE);
                 if (!modificationsOnForDisplay(menu, dispId)) {
                     restoreAppInfo(removeBtn);
+                    DesktopSnap.removePicker(menu);
                     removeChildByTag(menu, SLIDER_TAG);
                     removeChildByTag(menu, TOOLS_TAG);
                     return;
@@ -3427,11 +3429,13 @@ public final class SystemUIWindowDecorHook {
                 Context ctx = menu.getContext();
                 if (!ModConfig.getBoolean(ctx, ModConfig.KEY_HEADER_MENU_CUSTOM_ENABLED, true)) {
                     restoreAppInfo(removeBtn);
+                    DesktopSnap.removePicker(menu);
                     removeChildByTag(menu, SLIDER_TAG);
                     removeChildByTag(menu, TOOLS_TAG);
                     return;
                 }
-                if (ModConfig.getBoolean(ctx, ModConfig.KEY_ADD_APP_INFO_BTN, true)) {
+                boolean showAppInfo = ModConfig.getBoolean(ctx, ModConfig.KEY_ADD_APP_INFO_BTN, true);
+                if (showAppInfo) {
                     rewriteAppInfo(removeBtn, param.thisObject);
                 } else {
                     restoreAppInfo(removeBtn);
@@ -3446,6 +3450,9 @@ public final class SystemUIWindowDecorHook {
                 } else {
                     removeChildByTag(menu, TOOLS_TAG);
                 }
+                DesktopSnap.addPicker(menu, field(param.thisObject, "mTaskInfo"),
+                        findSysUiView(menu, IDX_SNAP_LEFT), findSysUiView(menu, IDX_SNAP_RIGHT),
+                        showAppInfo ? removeBtn : null, menuTextColor(removeBtn));
             } catch (Throwable error) {
                 if (!loggedMenu) {
                     loggedMenu = true;
@@ -3479,6 +3486,10 @@ public final class SystemUIWindowDecorHook {
                 View tools = SysUiHelpers.findChildByTag(vg, TOOLS_TAG);
                 if (tools != null) {
                     extra += sliderBlockHeight(tools, param.thisObject);
+                }
+                View picker = SysUiHelpers.findChildByTag(vg, SnapPicker.TAG);
+                if (picker != null) {
+                    extra += sliderBlockHeight(picker, param.thisObject);
                 }
                 if (extra <= 0) {
                     return;
@@ -3838,7 +3849,7 @@ public final class SystemUIWindowDecorHook {
         }
     }
 
-    private static boolean isTaskInfoVisible(Object taskInfo) {
+    static boolean isTaskInfoVisible(Object taskInfo) {
         if (taskInfo == null) {
             return true;
         }
@@ -4092,7 +4103,7 @@ public final class SystemUIWindowDecorHook {
         } catch (Throwable ignored) {}
     }
 
-    private static void closeAppMenu(Integer id) {
+    static void closeAppMenu(Integer id) {
         if (id == null) {
             return;
         }
@@ -4890,7 +4901,7 @@ public final class SystemUIWindowDecorHook {
         }
     }
 
-    private static Integer taskId(Object task) {
+    static Integer taskId(Object task) {
         Object value = field(task, "taskId");
         return value instanceof Integer ? (Integer) value : null;
     }
@@ -4926,7 +4937,7 @@ public final class SystemUIWindowDecorHook {
         }
     }
 
-    private static boolean surfaceValid(Object surface) {
+    static boolean surfaceValid(Object surface) {
         if (surface == null) {
             return false;
         }
@@ -5239,7 +5250,7 @@ public final class SystemUIWindowDecorHook {
         }
     }
 
-    private static Object newTransaction(Object sample) {
+    static Object newTransaction(Object sample) {
         try {
             if (!ensureRelativeLayer(sample) || transactionCtor == null) {
                 return null;
@@ -5250,13 +5261,15 @@ public final class SystemUIWindowDecorHook {
         }
     }
 
-    private static final class TaskChrome {
+    static final class TaskChrome {
         final int id;
         volatile Object task;
         volatile Object host;
         volatile Object info;
         volatile int displayId;
         volatile int front;
+
+        volatile Rect snappedBounds;
 
         TaskChrome(int id) {
             this.id = id;
@@ -5420,7 +5433,7 @@ public final class SystemUIWindowDecorHook {
                 view != null ? SysUiHelpers.getViewDisplayId(view) : Display.DEFAULT_DISPLAY);
     }
 
-    private static boolean modificationsOnForDisplay(View view, int displayId) {
+    static boolean modificationsOnForDisplay(View view, int displayId) {
         Context context = null;
         try {
             if (view != null) {
@@ -5729,7 +5742,7 @@ public final class SystemUIWindowDecorHook {
         return cached;
     }
 
-    private static Object field(Object target, String name) {
+    static Object field(Object target, String name) {
         if (target == null || name == null) {
             return null;
         }

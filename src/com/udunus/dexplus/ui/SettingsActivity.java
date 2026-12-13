@@ -242,37 +242,6 @@ public class SettingsActivity extends Activity {
     private final List<View> mExternalFileBasedDependents = new ArrayList<>();
     private final List<Runnable> mPrefSyncUpdaters = new ArrayList<>();
 
-    private static final class SeekBarRowHandle {
-        final LinearLayout container;
-        final SeekBar seekBar;
-        final TextView resetChip;
-        final TextView summaryTv;
-        final String defaultSummary;
-
-        SeekBarRowHandle(
-                LinearLayout container,
-                SeekBar seekBar,
-                TextView resetChip,
-                TextView summaryTv,
-                String defaultSummary) {
-            this.container = container;
-            this.seekBar = seekBar;
-            this.resetChip = resetChip;
-            this.summaryTv = summaryTv;
-            this.defaultSummary = defaultSummary;
-        }
-
-        void setSyncedDisabled(boolean disabled, String note) {
-            seekBar.setEnabled(!disabled);
-            if (resetChip != null) {
-                resetChip.setEnabled(!disabled);
-                resetChip.setAlpha(disabled ? 0.35f : 1.0f);
-            }
-            container.setAlpha(disabled ? 0.48f : 1.0f);
-            summaryTv.setText(disabled && note != null ? note : defaultSummary);
-        }
-    }
-
     private static final class FolderPathHandle {
         final String key;
         final String defaultPath;
@@ -289,8 +258,37 @@ public class SettingsActivity extends Activity {
         }
     }
 
-    private SeekBarRowHandle mInternalIconScaleRow;
-    private SeekBarRowHandle mExternalIconScaleRow;
+    private static final class DesktopScaleRow {
+        final LinearLayout row;
+        final TextView summary;
+        final CharSequence normalText;
+
+        DesktopScaleRow(LinearLayout row, TextView summary) {
+            this.row = row;
+            this.summary = summary;
+            this.normalText = summary.getText();
+        }
+
+        void update(ModConfig.SharedDesktopGrid grid, boolean external, boolean enabled) {
+            boolean locked = grid != null && external != grid.externalControlsGrid;
+            setViewTreeEnabled(row, enabled && !locked);
+            row.setAlpha(locked ? 0.48f : 1f);
+            summary.setText(locked ? "Shared grid (" + grid.columns + " × " + grid.rows
+                    + "). Adjust icon size on the " + (external ? "built-in" : "external")
+                    + " desktop. Your saved size returns when the grids are separate." : normalText);
+        }
+    }
+
+    private DesktopScaleRow mInternalScaleRow;
+    private DesktopScaleRow mExternalScaleRow;
+
+    private void refreshDesktopScaleRows() {
+        ModConfig.SharedDesktopGrid grid = ModConfig.sharedDesktopGrid(this, mPrefs);
+        if (mInternalScaleRow != null) mInternalScaleRow.update(grid, false, true);
+        if (mExternalScaleRow != null) mExternalScaleRow.update(grid, true,
+                mPrefs.getBoolean(ModConfig.KEY_EXTERNAL_DESKTOP_ENABLED, false));
+    }
+
     private FolderPathHandle mInternalFolderHandle;
     private FolderPathHandle mExternalFolderHandle;
 
@@ -299,7 +297,7 @@ public class SettingsActivity extends Activity {
         public void run() {
             if (isFinishing() || isDestroyed()) return;
             refreshHeroAndDiagnostics();
-            refreshSharedDesktopIconSyncState();
+            refreshDesktopScaleRows();
         }
     };
 
@@ -486,8 +484,8 @@ public class SettingsActivity extends Activity {
         mExternalDesktopDependents.clear();
         mExternalFileBasedDependents.clear();
         mPrefSyncUpdaters.clear();
-        mInternalIconScaleRow = null;
-        mExternalIconScaleRow = null;
+        mInternalScaleRow = null;
+        mExternalScaleRow = null;
         mInternalFolderHandle = null;
         mExternalFolderHandle = null;
         mHeroDisplaySummaryTv = null;
@@ -693,9 +691,7 @@ public class SettingsActivity extends Activity {
             v.setAlpha((extFileBased || insideDisabledParent) ? 1.0f : 0.44f);
             setViewTreeEnabled(v, extFileBased);
         }
-
-        // Apply icon scale sync override after parent-group states are settled.
-        refreshSharedDesktopIconSyncState();
+        refreshDesktopScaleRows();
     }
 
     private static void setGroupEnabled(List<View> views, boolean enabled) {
@@ -1714,7 +1710,7 @@ public class SettingsActivity extends Activity {
                 ModConfig.KEY_HIDE_STATUS_BAR, true, true);
         addSwitchRow(barCard,
                 "Drag Window to Top Edge to Maximize",
-                "Dragging a window to the top edge maximizes it instead of switching to full-screen tablet mode.",
+                "Drag to the center of the top edge to maximize. Drag to either side of center to fill the top half, or to a corner to fill a quarter.",
                 ModConfig.KEY_TOP_EDGE_MAXIMIZE, true, true);
         addSwitchRow(barCard,
                 "Fullscreen Inside Window",
@@ -1832,7 +1828,7 @@ public class SettingsActivity extends Activity {
                         "Iconless Strip (Show Desktop)"
                 },
                 ModConfig.DEFAULT_TASKBAR_HOME_STYLE, accent, true);
-        SeekBarRowHandle sliverHandle = addSeekBarRow(layoutCard,
+        LinearLayout sliverHandle = addSeekBarRow(layoutCard,
                 "Home Strip Thickness",
                 "Clickable width of the iconless Show Desktop strip (Default: 15 dp).",
                 external ? ModConfig.KEY_EXTERNAL_TASKBAR_HOME_SLIVER_DP : ModConfig.KEY_TASKBAR_HOME_SLIVER_DP,
@@ -1843,12 +1839,12 @@ public class SettingsActivity extends Activity {
             mInternalCustomLayoutDependents.add(alignRow);
             mInternalCustomLayoutDependents.add(homeStyleRow);
             mInternalCustomLayoutDependents.add(editorSection);
-            mInternalHomeSliverDependents.add(sliverHandle.container);
+            mInternalHomeSliverDependents.add(sliverHandle);
         } else {
             mExternalCustomLayoutDependents.add(alignRow);
             mExternalCustomLayoutDependents.add(homeStyleRow);
             mExternalCustomLayoutDependents.add(editorSection);
-            mExternalHomeSliverDependents.add(sliverHandle.container);
+            mExternalHomeSliverDependents.add(sliverHandle);
         }
         page.addView(layoutCard);
 
@@ -1870,12 +1866,12 @@ public class SettingsActivity extends Activity {
                         "Desktop Full Panel"
                 },
                 0, accent, true);
-        SeekBarRowHandle colsHandle = addSeekBarRow(drawerCard,
+        LinearLayout colsHandle = addSeekBarRow(drawerCard,
                 "App Drawer Columns",
                 "Grid column count for the Start Menu popup; Full Panel adds 2 extra columns automatically (Default: 5).",
                 ModConfig.KEY_APP_DRAWER_COLUMNS,
                 4, 8, 5, " cols", true, true, accent);
-        SeekBarRowHandle drawerScaleHandle = addSeekBarRow(drawerCard,
+        LinearLayout drawerScaleHandle = addSeekBarRow(drawerCard,
                 "App Drawer Icon Size",
                 "Scales app icons and labels inside the custom App Drawer (Default: 100%).",
                 ModConfig.KEY_APP_DRAWER_ICON_SCALE,
@@ -1883,12 +1879,12 @@ public class SettingsActivity extends Activity {
         if (!external) {
             mInternalTaskbarDependents.add(drawerCard);
             mInternalCustomDrawerDependents.add(styleRow);
-            mInternalCustomDrawerDependents.add(colsHandle.container);
-            mInternalCustomDrawerDependents.add(drawerScaleHandle.container);
+            mInternalCustomDrawerDependents.add(colsHandle);
+            mInternalCustomDrawerDependents.add(drawerScaleHandle);
         } else {
             mExternalCustomDrawerDependents.add(styleRow);
-            mExternalCustomDrawerDependents.add(colsHandle.container);
-            mExternalCustomDrawerDependents.add(drawerScaleHandle.container);
+            mExternalCustomDrawerDependents.add(colsHandle);
+            mExternalCustomDrawerDependents.add(drawerScaleHandle);
         }
         page.addView(drawerCard);
 
@@ -1899,14 +1895,14 @@ public class SettingsActivity extends Activity {
         addSeekBarRow(scaleCard,
                 external ? "External Taskbar Icon & Text Scale" : "Taskbar Icon & Text Scale",
                 external
-                        ? "Independent icon and indicator scale for external monitors (Default: 100%)."
+                        ? "Adjusts icons and text relative to the external display’s DPI. At 100%, they follow the display scale."
                         : "Adjusts app icons and status indicators on the built-in display taskbar (Default: 100%).",
                 external ? ModConfig.KEY_EXTERNAL_TASKBAR_ICON_SCALE : ModConfig.KEY_TASKBAR_ICON_SCALE,
                 70, 140, 100, "%", true, true, accent);
         addSeekBarRow(scaleCard,
                 external ? "External Taskbar Height" : "Taskbar Height",
                 external
-                        ? "Independent taskbar height multiplier for external monitors (Default: 100%)."
+                        ? "Adjusts taskbar height relative to the external display’s DPI. At 100%, it follows the display scale."
                         : "Adjusts the overall height of the built-in display taskbar (Default: 100%).",
                 external ? ModConfig.KEY_EXTERNAL_TASKBAR_HEIGHT_SCALE : ModConfig.KEY_TASKBAR_HEIGHT_SCALE,
                 75, 135, 100, "%", false, true, accent);
@@ -2754,7 +2750,7 @@ public class SettingsActivity extends Activity {
 
         if (external) {
             addInfoBanner(page,
-                    "External Desktop runs as an independent instance with its own settings and shortcuts. If both desktops use File-Based mode with the same folder while a monitor is connected, their horizontal grid automatically syncs to the wider column count.",
+                    "When both desktops use the same folder, they share one grid so shortcuts line up on both screens. The display that fits more columns controls the grid. Use separate folders for independent icon sizes.",
                     COLOR_EXTERNAL);
 
             addSectionLabel(page, "EXTERNAL MONITOR DESKTOP", accent);
@@ -2842,17 +2838,14 @@ public class SettingsActivity extends Activity {
 
         addSectionLabel(page, external ? "EXTERNAL ICON SIZE" : "BUILT-IN ICON SIZE", accent);
         LinearLayout gridCard = createCard();
-        SeekBarRowHandle iconScaleHandle = addSeekBarRow(gridCard,
+        addSeekBarRow(gridCard,
                 external ? "External Desktop Icon Size" : "Desktop Icon Size",
                 external
-                        ? "Scales external desktop icons and labels and computes grid columns/rows automatically (Default: 100%)."
+                        ? "Adjusts icon and label size relative to the external display’s DPI. Both screens use the same rows and columns when sharing a folder."
                         : "Scales built-in desktop icons and labels and computes grid columns/rows automatically (Default: 100%).",
                 keyIconScale, 70, 140, 100, "%", false, true, accent);
         if (external) {
-            mExternalIconScaleRow = iconScaleHandle;
             mExternalDesktopDependents.add(gridCard);
-        } else {
-            mInternalIconScaleRow = iconScaleHandle;
         }
         page.addView(gridCard);
 
@@ -2996,95 +2989,6 @@ public class SettingsActivity extends Activity {
         }
         ed.commit();
         ModConfig.broadcastChanges(this, mPrefs);
-    }
-
-    private void refreshSharedDesktopIconSyncState() {
-        if (mInternalIconScaleRow == null && mExternalIconScaleRow == null) return;
-        boolean extEnabled = mPrefs.getBoolean(ModConfig.KEY_EXTERNAL_DESKTOP_ENABLED, false);
-        boolean intFileBased = mPrefs.getBoolean(ModConfig.KEY_DESKTOP_FILE_BASED, false);
-        boolean extFileBased = mPrefs.getBoolean(ModConfig.KEY_EXTERNAL_DESKTOP_FILE_BASED, false);
-        String defPath = ModConfig.getDefaultDesktopFolderPath();
-        String intPath = ModConfig.normalizeDesktopFolderPath(mPrefs.getString(ModConfig.KEY_DESKTOP_FOLDER_PATH, defPath));
-        String extPath = ModConfig.normalizeDesktopFolderPath(mPrefs.getString(ModConfig.KEY_EXTERNAL_DESKTOP_FOLDER_PATH, defPath));
-        boolean sharedFolder = extEnabled && intFileBased && extFileBased && intPath.equals(extPath);
-
-        if (!sharedFolder) {
-            if (mInternalIconScaleRow != null) mInternalIconScaleRow.setSyncedDisabled(false, null);
-            if (mExternalIconScaleRow != null && extEnabled) mExternalIconScaleRow.setSyncedDisabled(false, null);
-            return;
-        }
-
-        DisplayMetrics builtInDm = getResources().getDisplayMetrics();
-        int intW = builtInDm.widthPixels;
-        float intDensity = builtInDm.density;
-        int extW = 0;
-        float extDensity = 1.0f;
-        boolean foundExternal = false;
-        try {
-            if (mDisplayManager != null) {
-                Display defDisp = mDisplayManager.getDisplay(Display.DEFAULT_DISPLAY);
-                if (defDisp != null && defDisp.isValid()) {
-                    DisplayMetrics dm0 = new DisplayMetrics();
-                    defDisp.getRealMetrics(dm0);
-                    if (dm0.widthPixels > 0) {
-                        intW = dm0.widthPixels;
-                        intDensity = dm0.density;
-                    }
-                }
-                Display[] displays = mDisplayManager.getDisplays();
-                if (displays != null) {
-                    for (Display d : displays) {
-                        if (d != null && d.getDisplayId() != Display.DEFAULT_DISPLAY && d.isValid()) {
-                            DisplayMetrics dme = new DisplayMetrics();
-                            d.getRealMetrics(dme);
-                            if (dme.widthPixels > 0) {
-                                extW = dme.widthPixels;
-                                extDensity = dme.density;
-                                foundExternal = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        } catch (Throwable ignored) {}
-
-        // Do not fake an external monitor width or disable controls when no monitor is connected.
-        if (!foundExternal) {
-            if (mInternalIconScaleRow != null) mInternalIconScaleRow.setSyncedDisabled(false, null);
-            if (mExternalIconScaleRow != null) mExternalIconScaleRow.setSyncedDisabled(false, null);
-            return;
-        }
-
-        int intScale = clampInt(mPrefs.getInt(ModConfig.KEY_DESKTOP_ICON_SCALE, 100), 70, 140);
-        int extScale = clampInt(mPrefs.getInt(ModConfig.KEY_EXTERNAL_DESKTOP_ICON_SCALE, 100), 70, 140);
-        int intCols = ModConfig.computeDesktopNaturalCols(intW, intDensity, intScale);
-        int extCols = ModConfig.computeDesktopNaturalCols(extW, extDensity, extScale);
-
-        if (intCols < extCols) {
-            if (mInternalIconScaleRow != null) {
-                mInternalIconScaleRow.setSyncedDisabled(true,
-                        "Synced to External Desktop's horizontal grid (" + extCols
-                                + " cols) while both desktops share this folder. Your saved size ("
-                                + intScale + "%) will apply automatically if you choose a different folder.");
-            }
-            if (mExternalIconScaleRow != null) {
-                mExternalIconScaleRow.setSyncedDisabled(false, null);
-            }
-        } else if (extCols < intCols) {
-            if (mExternalIconScaleRow != null) {
-                mExternalIconScaleRow.setSyncedDisabled(true,
-                        "Synced to Internal Desktop's horizontal grid (" + intCols
-                                + " cols) while both desktops share this folder. Your saved size ("
-                                + extScale + "%) will apply automatically if you choose a different folder.");
-            }
-            if (mInternalIconScaleRow != null) {
-                mInternalIconScaleRow.setSyncedDisabled(false, null);
-            }
-        } else {
-            if (mInternalIconScaleRow != null) mInternalIconScaleRow.setSyncedDisabled(false, null);
-            if (mExternalIconScaleRow != null) mExternalIconScaleRow.setSyncedDisabled(false, null);
-        }
     }
 
     private void addInfoBanner(LinearLayout parent, String text, int accent) {
@@ -3463,7 +3367,7 @@ public class SettingsActivity extends Activity {
         return mPrefs.getBoolean(key, defaultValue);
     }
 
-    private SeekBarRowHandle addSeekBarRow(
+    private LinearLayout addSeekBarRow(
             LinearLayout card,
             String title,
             String summary,
@@ -3525,10 +3429,7 @@ public class SettingsActivity extends Activity {
                 mPrefs.edit().putInt(key, v).commit();
                 valTv.setText(formatSeekBarValue(v, signed, unitSuffix));
                 ModConfig.broadcastChanges(SettingsActivity.this, mPrefs);
-                if (ModConfig.KEY_DESKTOP_ICON_SCALE.equals(key)
-                        || ModConfig.KEY_EXTERNAL_DESKTOP_ICON_SCALE.equals(key)) {
-                    refreshSharedDesktopIconSyncState();
-                } else if (ModConfig.KEY_INTERNAL_DEX_DPI_SCALE.equals(key)
+                if (ModConfig.KEY_INTERNAL_DEX_DPI_SCALE.equals(key)
                         || ModConfig.KEY_EXTERNAL_DEX_DPI_SCALE.equals(key)) {
                     refreshHeroAndDiagnostics();
                 } else if (ModConfig.KEY_APP_DRAWER_COLUMNS.equals(key)
@@ -3553,10 +3454,8 @@ public class SettingsActivity extends Activity {
             }
         });
 
-        TextView resetChipRef = null;
         if (allowReset) {
             TextView resetChip = new TextView(this);
-            resetChipRef = resetChip;
             resetChip.setText("Reset");
             resetChip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
             resetChip.setTextColor(mTextSecondary);
@@ -3582,10 +3481,7 @@ public class SettingsActivity extends Activity {
                         mSuppressPrefCallbacks = false;
                     }
                     ModConfig.broadcastChanges(SettingsActivity.this, mPrefs);
-                    if (ModConfig.KEY_DESKTOP_ICON_SCALE.equals(key)
-                            || ModConfig.KEY_EXTERNAL_DESKTOP_ICON_SCALE.equals(key)) {
-                        refreshSharedDesktopIconSyncState();
-                    } else if (ModConfig.KEY_INTERNAL_DEX_DPI_SCALE.equals(key)
+                    if (ModConfig.KEY_INTERNAL_DEX_DPI_SCALE.equals(key)
                             || ModConfig.KEY_EXTERNAL_DEX_DPI_SCALE.equals(key)) {
                         refreshHeroAndDiagnostics();
                     } else if (ModConfig.KEY_APP_DRAWER_COLUMNS.equals(key)
@@ -3610,6 +3506,11 @@ public class SettingsActivity extends Activity {
         sumLp.topMargin = dp(4);
         sumLp.bottomMargin = dp(8);
         container.addView(sumTv, sumLp);
+        if (ModConfig.KEY_DESKTOP_ICON_SCALE.equals(key)) {
+            mInternalScaleRow = new DesktopScaleRow(container, sumTv);
+        } else if (ModConfig.KEY_EXTERNAL_DESKTOP_ICON_SCALE.equals(key)) {
+            mExternalScaleRow = new DesktopScaleRow(container, sumTv);
+        }
 
         ColorStateList accentTint = ColorStateList.valueOf(accentColor);
         sb.setThumbTintList(accentTint);
@@ -3652,7 +3553,7 @@ public class SettingsActivity extends Activity {
         if (showDivider) {
             addDivider(card);
         }
-        return new SeekBarRowHandle(container, sb, resetChipRef, sumTv, summary);
+        return container;
     }
 
     private static String formatSeekBarValue(int value, boolean signed, String unitSuffix) {
@@ -3870,7 +3771,6 @@ public class SettingsActivity extends Activity {
         mPrefs.edit().putString(key, normalized).commit();
         ModConfig.broadcastChanges(this, mPrefs);
         refreshFolderStatus(external ? mExternalFolderHandle : mInternalFolderHandle);
-        refreshSharedDesktopIconSyncState();
         Toast.makeText(this, "Desktop folder set to " + normalized, Toast.LENGTH_SHORT).show();
     }
 
@@ -3928,7 +3828,6 @@ public class SettingsActivity extends Activity {
                         mPrefs.edit().remove(key).commit();
                         ModConfig.broadcastChanges(SettingsActivity.this, mPrefs);
                         refreshFolderStatus(external ? mExternalFolderHandle : mInternalFolderHandle);
-                        refreshSharedDesktopIconSyncState();
                     }
                 })
                 .setNegativeButton("Cancel", null)
@@ -3955,7 +3854,6 @@ public class SettingsActivity extends Activity {
                         mPrefs.edit().putString(key, normalized).commit();
                         ModConfig.broadcastChanges(SettingsActivity.this, mPrefs);
                         refreshFolderStatus(external ? mExternalFolderHandle : mInternalFolderHandle);
-                        refreshSharedDesktopIconSyncState();
                         dialog.dismiss();
                     }
                 });

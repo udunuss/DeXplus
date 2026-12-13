@@ -82,6 +82,7 @@ public final class LauncherClassResolver {
 
     public static final class ResolvedClasses {
         public String homeContextClickClass;
+        public String recentsProxyClass;
         public String keyGestureHandlerClass;
         public final Set<String> touchControllerClasses = new LinkedHashSet<String>();
         public String taskbarHoneyPotClass;
@@ -139,7 +140,7 @@ public final class LauncherClassResolver {
         }
     }
 
-    private static final int CACHE_VERSION = 2;
+    private static final int CACHE_VERSION = 3;
     private static final String MODULE_STAMP = "1.3.3-r1";
     private static final String CACHE_FILE_NAME = "dexplus_class_cache_v2.json";
 
@@ -285,6 +286,7 @@ public final class LauncherClassResolver {
             if (!fingerprint.equals(json.optString("fingerprint", ""))) return null;
 
             ResolvedClasses out = new ResolvedClasses();
+            out.recentsProxyClass = emptyToNull(json.optString("recentsProxyClass", null));
             out.homeContextClickClass = emptyToNull(json.optString("homeContextClickClass", null));
             out.keyGestureHandlerClass = emptyToNull(json.optString("keyGestureHandlerClass", null));
             readStringCollection(json.optJSONArray("touchControllerClasses"), out.touchControllerClasses);
@@ -322,6 +324,7 @@ public final class LauncherClassResolver {
             json.put("version", CACHE_VERSION);
             json.put("moduleStamp", MODULE_STAMP);
             json.put("fingerprint", fingerprint);
+            json.put("recentsProxyClass", res.recentsProxyClass);
             json.put("homeContextClickClass", res.homeContextClickClass);
             json.put("keyGestureHandlerClass", res.keyGestureHandlerClass);
             json.put("touchControllerClasses", new JSONArray(res.touchControllerClasses));
@@ -484,6 +487,22 @@ public final class LauncherClassResolver {
 
                         if (classDataOff <= 0 || classDataOff >= dex.data.length) {
                             continue;
+                        }
+
+                        if (clsDesc.startsWith("Lcom/android/wm/shell/recents/")
+                                && (accessFlags & ACC_INTERFACE) == 0) {
+                            ClassMembers candidate = dex.readMembers(classDataOff);
+                            if (candidate.hasFieldType("Landroid/os/IBinder;")) {
+                                for (MethodSig method : candidate.methods) {
+                                    if (method.params.length >= 3
+                                            && "Landroid/app/PendingIntent;".equals(method.params[0])
+                                            && "Landroid/content/Intent;".equals(method.params[1])
+                                            && "Landroid/os/Bundle;".equals(method.params[2])) {
+                                        out.recentsProxyClass = descriptorToClassName(clsDesc);
+                                        break;
+                                    }
+                                }
+                            }
                         }
 
                         boolean isViewBindingBase = T_VIEW_DATA_BINDING.equals(superDesc);

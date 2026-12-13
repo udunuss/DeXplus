@@ -48,7 +48,8 @@ The DeX+ app organizes settings into four scope-badged groups: **Overview**, **S
 Applies across all displays:
 
 - **Hide Top Status Bar.** Hides the top status bar in desktop mode so windows can use that space.
-- **Drag Window to Top Edge to Maximize.** Dragging a window anywhere along the top edge (left, center, or right, with no center dead zone) maximizes it instead of leaving DeX. Maximized windows automatically get square corners (`0` radius).
+- **Drag Window to Top Edge to Maximize.** Drag to the center of the top edge to maximize. Pull down from any draggable part of the title bar to restore the window. Maximized windows automatically get square corners (`0` radius).
+- **Window tiling.** Drag to a corner for a quarter, to the left, right, or bottom edge for a half, or just off-center along the top edge for the top half. Drag a shared edge to resize a row or column, or the intersection to resize both.
 - **Fullscreen inside the window.** A video fills the window it is already in without resizing it. When turned off, system fullscreen stays inside DeX and cleanly restores desktop windows, icons, and wallpaper on exit.
 - **Allow All Apps in Resizable Windows.** Lets every installed app run in a freeform window and be resized.
 - **Always-on-Top Pin Button.** Adds a pin button that keeps a window above others, including while dragging unpinned windows. Unpinning an unfocused window tucks it cleanly right behind the active window.
@@ -59,6 +60,7 @@ Applies across all displays:
 - **Enable Enhanced Window Menu.** Adds extra tools to the menu opened from the app icon:
   - **Window Opacity Slider** (20%–100%)
   - **Center & Keep Awake Buttons**
+  - **Tiling picker** for four halves and four corners
   - **Show App Info Shortcut**
 - **Default Window Opacity.** Starting opacity for windows you have not adjusted individually. Default 100%. Range 30% to 100% (with **Reset**).
 
@@ -89,13 +91,13 @@ Applies strictly to connected monitors and simulated secondary displays without 
 - **External Taskbar:**
   - **Enable Custom Taskbar Layout.** Independent per-display 4-zone taskbar customization, drag-and-drop item placement, Main Bar alignment, and Show Desktop strip (off by default).
   - **Enable Custom App Drawer (Start Menu).** Independent Start Menu / Desktop Full Panel toggle for external displays (off by default).
-  - **External Taskbar Icon & Text Scale.** 70%–140% (Default 100%, with **Reset**).
-  - **External Taskbar Height.** 75%–135% (Default 100%, with **Reset**).
+  - **External Taskbar Icon & Text Scale.** Icons and text follow the external display’s DPI. Adjust from 70% to 140% or use **Reset** to return to 100%.
+  - **External Taskbar Height.** Adjust from 75% to 135% of the height at the external display’s DPI. **Reset** restores 100%.
 - **External Desktop:**
   - **Enable Custom Desktop on External Displays.** Runs an independent instance of the DeX+ desktop workspace on external monitors, launching apps directly onto the external display.
   - **Copy Settings from Internal Desktop.** One-tap profile copy from Internal Desktop.
   - **Full Independent Settings.** Independent resizable-window launch, free grid placement, double-click, file-based desktop, custom folder path, `"New"` menu file types, icon size, and shortcut management.
-  - **Shared Folder Horizontal Grid Sync.** When both Internal and External Desktops use File-Based mode with the same folder, the narrower desktop automatically adapts its square grid and icon sizing to match the wider desktop's horizontal column count, syncs icon moves instantaneously across displays, and grays out the synced desktop's icon size slider while preserving its saved preference if you later switch folders.
+  - **Shared desktop folders.** When both desktops use the same folder, they share rows and columns so shortcuts occupy the same slots on both screens. The display that fits more columns controls icon sizing. The other slider stays locked and keeps its saved value for when the grids separate. Taskbar sizes and display DPI remain independent.
 - **External Display & DPI:**
   - **External DeX DPI Multiplier.** Runtime density multiplier (`0.50x` to `2.00x`, default `1.00x`) applied dynamically on top of the external display's original system density, affecting apps, windows, and UI independently of the built-in display without mutating stored system DPI.
 
@@ -161,7 +163,14 @@ On Termux, if `d8` is not installed, set `R8_JAR` to an `r8.jar` path; `build.sh
 
 ## Version
 
-`1.4.1-dex` (`versionCode` 10401)
+`1.5.0-dex` (`versionCode` 10500)
+
+### Highlights in `1.5.0-dex`
+
+- **Eight-Way Window Tiling.** Drag a window to an edge or corner, or click the app icon and choose a tile above **App info**. All four corners share one horizontal and one vertical divider. Newly snapped windows use the space left after resizing.
+- **Window Drag Fixes.** Restore a maximized window from anywhere you can drag its title bar. On external displays, snap and maximize previews now wait until the pointer reaches the edge.
+- **External DeX.** The desktop switcher opens full screen and closes after you select a desktop. Taskbar and desktop icons now follow the external display’s DPI.
+- **File-Based Desktop.** Desktops sharing a folder now use the same rows and columns, keeping shortcuts in matching positions. Right-click dragging opens only one context menu.
 
 ### Highlights in `1.4.1-dex`
 

@@ -7,6 +7,7 @@ import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.database.ContentObserver;
 import android.database.Cursor;
+import android.hardware.display.DisplayManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -16,7 +17,9 @@ import android.os.HandlerThread;
 import android.os.Looper;
 import android.os.Process;
 import android.os.SystemClock;
+import android.util.DisplayMetrics;
 import android.util.Log;
+import android.view.Display;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -1046,16 +1049,60 @@ public final class ModConfig {
         return null;
     }
 
-    /** Returns true when both Internal and External Desktops are active, file-based, and share the exact same folder. */
-    public static boolean isSharedFileBasedDesktopFolder(Context context) {
-        if (context == null) return false;
-        if (!getBoolean(context, KEY_EXTERNAL_DESKTOP_ENABLED, false)) return false;
-        if (!getBoolean(context, KEY_DESKTOP_FILE_BASED, false)) return false;
-        if (!getBoolean(context, KEY_EXTERNAL_DESKTOP_FILE_BASED, false)) return false;
-        String defPath = getDefaultDesktopFolderPath();
-        String intPath = normalizeDesktopFolderPath(getString(context, KEY_DESKTOP_FOLDER_PATH, defPath));
-        String extPath = normalizeDesktopFolderPath(getString(context, KEY_EXTERNAL_DESKTOP_FOLDER_PATH, defPath));
-        return intPath.equals(extPath);
+    public static final class SharedDesktopGrid {
+        public final boolean externalControlsGrid;
+        public final int columns, rows, iconScale;
+
+        private SharedDesktopGrid(boolean external, int columns, int rows, int scale) {
+            this.externalControlsGrid = external;
+            this.columns = columns;
+            this.rows = rows;
+            this.iconScale = scale;
+        }
+    }
+
+    private static int gridScale(Map<String, ?> prefs, String key) {
+        Object value = prefs.get(key);
+        return value instanceof Number ? ((Number) value).intValue() : 100;
+    }
+
+    // Settings and One UI Home must agree on both the grid and which slider controls it.
+    // Use real display dimensions even when the settings activity is in a small window.
+    public static SharedDesktopGrid sharedDesktopGrid(Context context, SharedPreferences local) {
+        Map<String, ?> prefs = local != null ? local.getAll() : cache;
+        if (!Boolean.TRUE.equals(prefs.get(KEY_EXTERNAL_DESKTOP_ENABLED))
+                || !Boolean.TRUE.equals(prefs.get(KEY_DESKTOP_FILE_BASED))
+                || !Boolean.TRUE.equals(prefs.get(KEY_EXTERNAL_DESKTOP_FILE_BASED))) return null;
+        String internal = normalizeDesktopFolderPath((String) prefs.get(KEY_DESKTOP_FOLDER_PATH));
+        String external = normalizeDesktopFolderPath((String) prefs.get(KEY_EXTERNAL_DESKTOP_FOLDER_PATH));
+        if (!internal.equals(external)) return null;
+
+        DisplayManager dm = context.getSystemService(DisplayManager.class);
+        if (dm == null) return null;
+        SharedDesktopGrid leader = null;
+        boolean hasInternal = false, hasExternal = false;
+        for (Display display : dm.getDisplays()) {
+            if (!display.isValid()) continue;
+            boolean ext = display.getDisplayId() != Display.DEFAULT_DISPLAY;
+            if (ext && (display.getFlags() & Display.FLAG_PRIVATE) != 0) continue;
+            DisplayMetrics metrics = new DisplayMetrics();
+            display.getRealMetrics(metrics);
+            if (metrics.widthPixels <= 0 || metrics.heightPixels <= 0 || metrics.density <= 0) continue;
+            if (ext) hasExternal = true;
+            else hasInternal = true;
+
+            int scale = gridScale(prefs, ext ? KEY_EXTERNAL_DESKTOP_ICON_SCALE : KEY_DESKTOP_ICON_SCALE);
+            int cols = computeDesktopNaturalCols(metrics.widthPixels, metrics.density, scale);
+            // Prefer the built-in display for ties, regardless of display enumeration order.
+            if (leader != null && (leader.columns > cols || (leader.columns == cols && ext))) continue;
+            float d = metrics.density;
+            int cell = Math.max(1, (metrics.widthPixels - 2 * Math.round(14f * d)) / cols);
+            int heightScale = gridScale(prefs, ext ? KEY_EXTERNAL_TASKBAR_HEIGHT_SCALE : KEY_TASKBAR_HEIGHT_SCALE);
+            int taskbar = Math.round(Math.round(56f * d) * heightScale / 100f);
+            int usable = metrics.heightPixels - Math.round(14f * d) - Math.round(10f * d) - taskbar;
+            leader = new SharedDesktopGrid(ext, cols, Math.max(2, usable / cell), scale);
+        }
+        return hasInternal && hasExternal ? leader : null;
     }
 
     /** Computes the natural horizontal column count for a desktop display given its width, density, and icon scale percent. */
