@@ -1,4 +1,3 @@
-
 # DeX+
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -13,6 +12,7 @@
 Developed against MinsOS 1.2.3 (One UI 8.5) on a Galaxy Tab S7+. Other One UI versions or devices may differ.
 
 
+https://github.com/user-attachments/assets/0bc6eea5-ff93-4106-8765-adbae5f20b9d
 
 
 https://github.com/user-attachments/assets/e2592c10-9f5e-465f-a000-b518c6d268b6
