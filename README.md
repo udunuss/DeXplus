@@ -75,6 +75,7 @@ Applies across all displays:
   - **Copy Settings from External Desktop.** Copies workspace toggles, folder path, `"New"` menu file types, and icon size from External Desktop.
   - **Open Shortcuts in Resizable Windows / Free Grid Placement / Double-Click to Open Shortcuts.** Independent workspace behavior toggles.
   - **File-Based Desktop & Desktop Folder Path.** Uses a real storage folder (default `/storage/emulated/0/Desktop`) with `.dexsc` shortcuts, folders, APKs, media, and documents.
+  - **Extract ZIP.** Right-click a ZIP file to unpack it into a new folder beside the archive. If the name is taken, DeX+ adds a number, such as `Photos (2)`.
   - **Custom `"New"` Menu File Types.** Add, remove, or reset custom file templates shown under Desktop right-click → **New**.
   - **Desktop Icon Size.** 70%–140% square-cell grid scaling (Default 100%, with **Reset**).
   - **Create Classic Icons in Desktop Folder / Reset Internal Desktop Shortcuts.**
@@ -160,7 +161,13 @@ On Termux, if `d8` is not installed, set `R8_JAR` to an `r8.jar` path; `build.sh
 
 ## Version
 
-`1.4.0-dex` (`versionCode` 10400)
+`1.4.1-dex` (`versionCode` 10401)
+
+### Highlights in `1.4.1-dex`
+
+- **Redesigned Custom App Drawer / Start Menu.** Both popup and full-panel layouts now use a more opaque background, underlined tabs, matching icons, and a grid sized for complete rows. Search shows live result counts, and the empty **Pinned** tab includes **Browse all apps**.
+- **Extract ZIP on the File-Based Desktop.** Right-click a ZIP archive to extract it into a new folder beside the original. DeX+ checks file integrity and numbers the folder when its name is already taken. Supports up to 10,000 entries and 4 GiB of uncompressed data.
+- **Desktop Dialog Fix.** Delete and removal confirmations, **Properties**, the quick text viewer, and the fallback folder browser now appear above open DeX app windows on the same display.
 
 ### Highlights in `1.4.0-dex`
 

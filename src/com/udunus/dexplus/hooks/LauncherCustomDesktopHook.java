@@ -76,7 +76,9 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
+import android.view.Window;
 import android.view.WindowInsets;
+import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
@@ -3715,7 +3717,7 @@ public final class LauncherCustomDesktopHook {
                         + " from disk?";
             }
 
-            new AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            AlertDialog.Builder builder = new AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                     .setTitle(title)
                     .setMessage(msg)
                     .setPositiveButton(positive, new DialogInterface.OnClickListener() {
@@ -3724,8 +3726,8 @@ public final class LauncherCustomDesktopHook {
                             performRemoveItemsAsync(context, items);
                         }
                     })
-                    .setNegativeButton("Cancel", null)
-                    .show();
+                    .setNegativeButton("Cancel", null);
+            showDesktopDialog(context, builder);
         }
 
         private void performRemoveItemsAsync(final Context context, final List<DesktopShortcutItem> items) {
@@ -3852,6 +3854,33 @@ public final class LauncherCustomDesktopHook {
                         }
                     });
                 }
+            });
+        }
+
+        private void extractDesktopZip(final Context context, final File archive) {
+            final File desktop = getDesktopDirectory(context);
+            final boolean freePlacement = isFreePlacementDesktop(context);
+            Toast.makeText(context, "Extracting " + archive.getName(), Toast.LENGTH_SHORT).show();
+            sFileOpExecutor.execute(() -> {
+                final File folder;
+                try {
+                    folder = DesktopZip.extract(archive, desktop);
+                } catch (Exception e) {
+                    XposedBridge.log(ModConfig.TAG + ": ZIP extraction failed: " + e);
+                    mUiHandler.post(() -> Toast.makeText(context,
+                            "Could not extract " + archive.getName(), Toast.LENGTH_LONG).show());
+                    return;
+                }
+                DesktopFileOps.notifyMediaScannerPaths(context, Collections.singletonList(folder.getAbsolutePath()));
+                mUiHandler.post(() -> {
+                    if (isFileBasedDesktop(context) && desktop.equals(getDesktopDirectory(context))) {
+                        placeNewKeysOnDesktop(context, Collections.singletonList(FILE_ENTRY_PREFIX + folder.getName()),
+                                -1, -1, null, freePlacement);
+                        rebuildGridAsync();
+                        mUiHandler.removeCallbacks(mDebouncedFileRefresh);
+                    }
+                    Toast.makeText(context, "Extracted to " + folder.getName(), Toast.LENGTH_SHORT).show();
+                });
             });
         }
 
@@ -3996,6 +4025,10 @@ public final class LauncherCustomDesktopHook {
             }
             if (item.backingFile != null) {
                 if (isFileBasedDesktop(context)) {
+                    if (item.isFileEntry && !item.isDirectory
+                            && "zip".equals(DesktopFileOps.getFileExtension(item.backingFile.getName()))) {
+                        items.add(new DesktopMenuItem("Extract ZIP", () -> extractDesktopZip(context, item.backingFile)));
+                    }
                     items.add(new DesktopMenuItem("Copy", new Runnable() {
                         @Override
                         public void run() {
@@ -4861,11 +4894,11 @@ public final class LauncherCustomDesktopHook {
             } else if (!TextUtils.isEmpty(item.customPackage)) {
                 sb.append("\nPackage: ").append(item.customPackage);
             }
-            new AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            AlertDialog.Builder builder = new AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                     .setTitle("Properties")
                     .setMessage(sb.toString())
-                    .setPositiveButton("OK", null)
-                    .show();
+                    .setPositiveButton("OK", null);
+            showDesktopDialog(context, builder);
         }
     }
 
@@ -7321,6 +7354,44 @@ public final class LauncherCustomDesktopHook {
         showFolderFallbackDialog(context, folder, freeform);
     }
 
+    private static void showDesktopDialog(Context context, AlertDialog.Builder builder) {
+        Activity owner = unwrapActivity(context);
+        if (owner != null && (owner.isFinishing() || owner.isDestroyed())) return;
+
+        // Keep the desktop's display and theme, but place the dialog above freeform tasks.
+        AlertDialog dialog = builder.create();
+        Window window = dialog.getWindow();
+        int originalType = window.getAttributes().type;
+        try {
+            window.setType(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY);
+            dialog.show();
+        } catch (WindowManager.BadTokenException | SecurityException denied) {
+            // Some launcher builds do not have permission to draw overlays.
+            XposedBridge.log(ModConfig.TAG + ": desktop dialog overlay unavailable: " + denied);
+            window.setType(originalType);
+            try {
+                dialog.show();
+            } catch (WindowManager.BadTokenException | WindowManager.InvalidDisplayException gone) {
+                XposedBridge.log(ModConfig.TAG + ": desktop dialog host unavailable: " + gone);
+            }
+        } catch (WindowManager.InvalidDisplayException gone) {
+            return;
+        }
+
+        // An overlay can outlive its activity, particularly when a display disconnects.
+        if (owner != null && dialog.isShowing()) {
+            View decor = owner.getWindow().getDecorView();
+            View.OnAttachStateChangeListener listener = new View.OnAttachStateChangeListener() {
+                @Override public void onViewAttachedToWindow(View v) {}
+                @Override public void onViewDetachedFromWindow(View v) {
+                    dialog.dismiss();
+                }
+            };
+            decor.addOnAttachStateChangeListener(listener);
+            dialog.setOnDismissListener(ignored -> decor.removeOnAttachStateChangeListener(listener));
+        }
+    }
+
     private static void showFolderFallbackDialog(final Context context, final File folder, final boolean freeform) {
         File[] children = folder.listFiles();
         final List<File> entries = new ArrayList<>();
@@ -7364,7 +7435,7 @@ public final class LauncherCustomDesktopHook {
                 }
             });
         }
-        b.show();
+        showDesktopDialog(context, b);
     }
 
     private static void openFileEntryWithChooser(
@@ -7592,7 +7663,7 @@ public final class LauncherCustomDesktopHook {
                                 }
                             });
                         }
-                        b.show();
+                        showDesktopDialog(context, b);
                     }
                 });
             }

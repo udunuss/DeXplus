@@ -12,17 +12,15 @@ import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
-import android.graphics.Canvas;
 import android.graphics.Color;
-import android.graphics.ColorFilter;
 import android.graphics.Paint;
 import android.graphics.PixelFormat;
 import android.graphics.Point;
-import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.graphics.drawable.LayerDrawable;
 import android.hardware.display.DisplayManager;
 import android.net.Uri;
 import android.os.Build;
@@ -64,6 +62,7 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import com.udunus.dexplus.hooks.DrawerIcon.Symbol;
 import com.udunus.dexplus.util.ModConfig;
 
 import java.util.ArrayList;
@@ -504,8 +503,12 @@ final class LauncherStartMenuOverlay {
         TextView tabPinnedBtn;
         TextView sortToggleBtn;
         GridView appGrid;
-        TextView emptyStateTv;
-        TextView footerBadgeTv;
+        LinearLayout emptyState;
+        TextView emptyTitle;
+        TextView emptyAction;
+        TextView footerCount;
+        int rowHeight;
+        TextView resultCount;
         FrameLayout contextMenuLayer;
 
         AppGridAdapter adapter;
@@ -543,27 +546,27 @@ final class LauncherStartMenuOverlay {
             int uiNight = overlayCtx.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
             this.isDark = (uiNight != Configuration.UI_MODE_NIGHT_NO);
             if (isDark) {
-                colorSurface = 0xEE131824;
-                colorBorder = 0x33FFFFFF;
-                colorElevated = 0x1EFFFFFF;
+                colorSurface = 0xFF1A1E27;
+                colorBorder = 0x28FFFFFF;
+                colorElevated = 0x13FFFFFF;
                 colorTextPrimary = 0xFFF8FAFC;
-                colorTextSecondary = 0xFFA1AFC4;
-                colorAccent = 0xFF3B82F6;
-                colorHover = 0x26FFFFFF;
+                colorTextSecondary = 0xFFB3BDCD;
+                colorAccent = 0xFF96C4FF;
+                colorHover = 0x15FFFFFF;
                 colorRipple = 0x38FFFFFF;
-                colorDivider = 0x22FFFFFF;
-                colorMenuSurface = 0xF71A2132;
+                colorDivider = 0x17FFFFFF;
+                colorMenuSurface = 0xFF262C37;
             } else {
-                colorSurface = 0xF4F8FAFC;
+                colorSurface = 0xFFF9FAFD;
                 colorBorder = 0x260F172A;
-                colorElevated = 0x120F172A;
+                colorElevated = 0x0D0F172A;
                 colorTextPrimary = 0xFF0F172A;
                 colorTextSecondary = 0xFF475569;
-                colorAccent = 0xFF2563EB;
+                colorAccent = 0xFF205CC7;
                 colorHover = 0x160F172A;
                 colorRipple = 0x240F172A;
                 colorDivider = 0x1E0F172A;
-                colorMenuSurface = 0xFCFFFFFF;
+                colorMenuSurface = 0xFFFFFFFF;
             }
 
             measureDisplay();
@@ -673,43 +676,40 @@ final class LauncherStartMenuOverlay {
                 }
             });
 
-            // Main glass panel card
             panelCard = new LinearLayout(ctx);
             panelCard.setOrientation(LinearLayout.VERTICAL);
-            GradientDrawable cardBg = new GradientDrawable();
-            cardBg.setColor(colorSurface);
-            cardBg.setCornerRadius(dp(style == 1 ? 22 : 18));
+            GradientDrawable cardBg = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                    new int[]{isDark ? 0xFF273040 : 0xFFEEF4FF, colorSurface, colorSurface});
+            cardBg.setCornerRadius(dp(22));
             cardBg.setStroke(dp(1), colorBorder);
             panelCard.setBackground(cardBg);
-            panelCard.setElevation(dp(20));
+            panelCard.setClipToOutline(true);
+            panelCard.setElevation(dp(24));
             panelCard.setClickable(true);
-            panelCard.setPadding(dp(18), dp(16), dp(18), dp(12));
+            panelCard.setPadding(1, 1, 1, 1);
 
-            // 1. Search bar
             LinearLayout searchBox = new LinearLayout(ctx);
-            searchBox.setOrientation(LinearLayout.HORIZONTAL);
             searchBox.setGravity(Gravity.CENTER_VERTICAL);
-            searchBox.setPadding(dp(14), dp(8), dp(10), dp(8));
+            searchBox.setPadding(dp(16), 0, dp(8), 0);
             GradientDrawable searchBg = new GradientDrawable();
-            searchBg.setColor(colorElevated);
-            searchBg.setCornerRadius(dp(12));
-            searchBg.setStroke(dp(1), colorDivider);
+            searchBg.setColor(isDark ? 0x990F131C : Color.WHITE);
+            searchBg.setCornerRadius(dp(14));
+            searchBg.setStroke(dp(1), colorBorder);
             searchBox.setBackground(searchBg);
 
-            TextView searchGlyph = new TextView(ctx);
-            searchGlyph.setText("\uD83D\uDD0D");
-            searchGlyph.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-            searchGlyph.setTextColor(colorTextSecondary);
-            LinearLayout.LayoutParams glyphLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            glyphLp.setMarginEnd(dp(8));
-            searchBox.addView(searchGlyph, glyphLp);
+            ImageView magnifier = new ImageView(ctx);
+            magnifier.setImageDrawable(new DrawerIcon(Symbol.SEARCH, colorTextSecondary, dp(20)));
+            LinearLayout.LayoutParams lens = new LinearLayout.LayoutParams(dp(20), dp(20));
+            lens.setMarginEnd(dp(12));
+            searchBox.addView(magnifier, lens);
 
             searchInput = new EditText(ctx);
-            searchInput.setHint("Search apps...");
+            searchInput.setHint("Search apps");
+            searchInput.setOnFocusChangeListener((v, focused) ->
+                    searchBg.setStroke(dp(1), focused ? colorAccent : colorBorder));
             searchInput.setHintTextColor(colorTextSecondary);
             searchInput.setTextColor(colorTextPrimary);
-            searchInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+            searchInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
             searchInput.setBackground(null);
             searchInput.setSingleLine(true);
             searchInput.setPadding(0, dp(2), 0, dp(2));
@@ -722,10 +722,8 @@ final class LauncherStartMenuOverlay {
                 @Override
                 public void onTextChanged(CharSequence s, int start, int before, int count) {
                     currentQuery = s != null ? s.toString().trim() : "";
-                    if (clearSearchBtn != null) {
-                        clearSearchBtn.setVisibility(currentQuery.isEmpty() ? View.GONE : View.VISIBLE);
-                    }
                     rebuildFilteredList();
+                    appGrid.setSelection(0);
                 }
 
                 @Override
@@ -746,91 +744,56 @@ final class LauncherStartMenuOverlay {
                     return false;
                 }
             });
-            searchBox.addView(searchInput, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            searchBox.addView(searchInput, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
 
-            clearSearchBtn = new TextView(ctx);
-            clearSearchBtn.setText("\u2715");
-            clearSearchBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
-            clearSearchBtn.setTextColor(colorTextSecondary);
-            clearSearchBtn.setPadding(dp(8), dp(4), dp(8), dp(4));
-            clearSearchBtn.setVisibility(View.GONE);
-            clearSearchBtn.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    searchInput.setText("");
-                }
+            clearSearchBtn = button("Esc", v -> {
+                if (searchInput.length() == 0) dismiss(true);
+                else searchInput.setText("");
             });
-            searchBox.addView(clearSearchBtn);
+            clearSearchBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            clearSearchBtn.setPadding(0, 0, 0, 0);
+            searchBox.addView(clearSearchBtn, new LinearLayout.LayoutParams(dp(40), dp(30)));
 
             LinearLayout.LayoutParams searchLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            searchLp.bottomMargin = dp(12);
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(46));
+            searchLp.setMargins(dp(20), dp(20), dp(20), dp(8));
             panelCard.addView(searchBox, searchLp);
 
-            // 2. Tabs + Sort bar
             LinearLayout controlBar = new LinearLayout(ctx);
-            controlBar.setOrientation(LinearLayout.HORIZONTAL);
             controlBar.setGravity(Gravity.CENTER_VERTICAL);
-
-            tabAllBtn = createPillButton("All Apps", new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    if (activeTab != 0) {
-                        activeTab = 0;
-                        prefs.edit().putInt(KEY_LAST_TAB, 0).apply();
-                        updateTabStyles();
-                        rebuildFilteredList();
-                    }
-                }
-            });
-            LinearLayout.LayoutParams tabAllLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            tabAllLp.setMarginEnd(dp(8));
-            controlBar.addView(tabAllBtn, tabAllLp);
-
-            tabPinnedBtn = createPillButton("Pinned", new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    if (activeTab != 1) {
-                        activeTab = 1;
-                        prefs.edit().putInt(KEY_LAST_TAB, 1).apply();
-                        updateTabStyles();
-                        rebuildFilteredList();
-                    }
-                }
-            });
+            controlBar.setPadding(dp(16), 0, dp(16), 0);
+            tabAllBtn = button("All apps", v -> selectTab(0));
+            tabPinnedBtn = button("Pinned", v -> selectTab(1));
+            controlBar.addView(tabAllBtn);
             controlBar.addView(tabPinnedBtn);
 
-            View spacer = new View(ctx);
-            controlBar.addView(spacer, new LinearLayout.LayoutParams(0, dp(1), 1f));
+            resultCount = new TextView(ctx);
+            resultCount.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+            resultCount.setTextColor(colorTextSecondary);
+            resultCount.setPadding(dp(10), 0, 0, 0);
+            controlBar.addView(resultCount, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-            sortToggleBtn = createPillButton(sortMode == 1 ? "Sort: Recent" : "Sort: A\u2013Z",
-                    new View.OnClickListener() {
-                        @Override
-                        public void onClick(View v) {
-                            sortMode = (sortMode == 0) ? 1 : 0;
-                            prefs.edit().putInt(KEY_SORT_MODE, sortMode).apply();
-                            updateTabStyles();
-                            rebuildFilteredList();
-                        }
-                    });
+            sortToggleBtn = button("", v -> {
+                sortMode = 1 - sortMode;
+                prefs.edit().putInt(KEY_SORT_MODE, sortMode).apply();
+                rebuildFilteredList();
+                appGrid.setSelection(0);
+            });
+            setIcon(sortToggleBtn, Symbol.SORT, colorTextSecondary);
             controlBar.addView(sortToggleBtn);
+            panelCard.addView(controlBar, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(42)));
+            addDivider();
 
-            LinearLayout.LayoutParams ctrlLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            ctrlLp.bottomMargin = dp(10);
-            panelCard.addView(controlBar, ctrlLp);
-
-            // 3. App Grid + Empty state
             FrameLayout gridHolder = new FrameLayout(ctx);
 
             appGrid = new GridView(ctx);
             appGrid.setNumColumns(effectiveColumns());
             appGrid.setHorizontalSpacing(dp(6));
-            appGrid.setVerticalSpacing(dp(10));
+            appGrid.setVerticalSpacing(0);
             appGrid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
             appGrid.setClipToPadding(false);
-            appGrid.setPadding(dp(2), dp(4), dp(2), dp(8));
+            appGrid.setPadding(dp(16), 0, dp(16), 0);
             appGrid.setVerticalScrollBarEnabled(true);
             appGrid.setSelector(android.R.color.transparent);
             adapter = new AppGridAdapter();
@@ -838,51 +801,51 @@ final class LauncherStartMenuOverlay {
             gridHolder.addView(appGrid, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-            emptyStateTv = new TextView(ctx);
-            emptyStateTv.setTextColor(colorTextSecondary);
-            emptyStateTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-            emptyStateTv.setGravity(Gravity.CENTER);
-            emptyStateTv.setPadding(dp(24), dp(24), dp(24), dp(24));
-            emptyStateTv.setText("Loading apps...");
-            gridHolder.addView(emptyStateTv, new FrameLayout.LayoutParams(
+            emptyState = new LinearLayout(ctx);
+            emptyState.setOrientation(LinearLayout.VERTICAL);
+            emptyState.setGravity(Gravity.CENTER);
+            emptyTitle = new TextView(ctx);
+            emptyTitle.setGravity(Gravity.CENTER);
+            emptyTitle.setTextColor(colorTextPrimary);
+            emptyTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            emptyTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+            emptyTitle.setText("Loading apps…");
+            emptyTitle.setCompoundDrawablePadding(dp(12));
+            emptyState.addView(emptyTitle);
+            emptyAction = button("", v -> {
+                if (!currentQuery.isEmpty()) searchInput.setText("");
+                else selectTab(0);
+            });
+            emptyAction.setTextColor(colorAccent);
+            emptyAction.setVisibility(View.GONE);
+            emptyState.addView(emptyAction);
+            gridHolder.addView(emptyState, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-            panelCard.addView(gridHolder, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+            LinearLayout.LayoutParams gridLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+            gridLp.setMargins(0, dp(8), 0, dp(8));
+            panelCard.addView(gridHolder, gridLp);
 
-            // 4. Footer divider + utility bar
-            View footerDiv = new View(ctx);
-            footerDiv.setBackgroundColor(colorDivider);
-            LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
-            divLp.topMargin = dp(6);
-            divLp.bottomMargin = dp(8);
-            panelCard.addView(footerDiv, divLp);
-
+            addDivider();
             LinearLayout footer = new LinearLayout(ctx);
-            footer.setOrientation(LinearLayout.HORIZONTAL);
             footer.setGravity(Gravity.CENTER_VERTICAL);
+            footer.setBackgroundColor(isDark ? 0x37000000 : 0x080E2756);
+            footer.setPadding(dp(14), 0, dp(20), 0);
 
-            footerBadgeTv = new TextView(ctx);
-            footerBadgeTv.setText(builtIn ? "Internal DeX" : "External DeX");
-            footerBadgeTv.setTextColor(colorTextSecondary);
-            footerBadgeTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-            footerBadgeTv.setTypeface(Typeface.DEFAULT_BOLD);
-            footer.addView(footerBadgeTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-            addFooterShortcut(footer, "Files", new View.OnClickListener() {
+            addFooterShortcut(footer, Symbol.FILES, "Files", new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
                     launchFilesShortcut();
                 }
             });
-            addFooterShortcut(footer, "Settings", new View.OnClickListener() {
+            addFooterShortcut(footer, Symbol.SETTINGS, "Settings", new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
                     launchIntentShortcut(new Intent(Settings.ACTION_SETTINGS));
                 }
             });
-            addFooterShortcut(footer, "DeX+", new View.OnClickListener() {
+            addFooterShortcut(footer, Symbol.DEX, "DeX+", new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
                     Intent i = ctx.getPackageManager().getLaunchIntentForPackage(ModConfig.MODULE_PACKAGE);
@@ -893,10 +856,18 @@ final class LauncherStartMenuOverlay {
                     launchIntentShortcut(i);
                 }
             });
+            footerCount = new TextView(ctx);
+            footerCount.setTextColor(colorTextSecondary);
+            footerCount.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            footerCount.setGravity(Gravity.END);
+            footerCount.setSingleLine();
+            footerCount.setPaddingRelative(0, 0, dp(8), 0);
+            footerCount.setTooltipText(builtIn ? "Internal DeX" : "External DeX");
+            footer.addView(footerCount, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             addFooterPowerButton(footer);
 
             panelCard.addView(footer, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(60)));
 
             // Position panelCard inside rootBackdrop
             rootBackdrop.addView(panelCard, computePanelLayoutParams());
@@ -917,6 +888,21 @@ final class LauncherStartMenuOverlay {
             updateTabStyles();
         }
 
+        private int iconSize() {
+            return Math.round(dp(48) * (iconScalePercent / 100f));
+        }
+
+        private float labelSize() {
+            return 12f * Math.max(0.85f, Math.min(1.18f, iconScalePercent / 100f));
+        }
+
+        private int tileHeight() {
+            Paint paint = new Paint();
+            paint.setTextSize(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP,
+                    labelSize(), ctx.getResources().getDisplayMetrics()));
+            return dp(10) + iconSize() + dp(7) + 2 * paint.getFontMetricsInt(null) + dp(4);
+        }
+
         private FrameLayout.LayoutParams computePanelLayoutParams() {
             int availH = Math.max(dp(280), screenH - taskbarH - dp(24));
             int cardW;
@@ -925,22 +911,30 @@ final class LauncherStartMenuOverlay {
             int leftMargin = 0;
             int bottomMargin;
 
+            // Count the fixed controls and grid margins, then fit whole rows between them.
+            int fixed = panelCard.getPaddingTop() + panelCard.getPaddingBottom();
+            for (int i = 0; i < panelCard.getChildCount(); i++) {
+                LinearLayout.LayoutParams child = (LinearLayout.LayoutParams) panelCard.getChildAt(i).getLayoutParams();
+                fixed += child.topMargin + child.bottomMargin + child.height;
+            }
+            rowHeight = tileHeight();
+            int limit = Math.min(availH, Math.max(dp(420), Math.round(availH * 0.82f)));
+            int rows = Math.max(1, (limit - fixed) / rowHeight);
+            if (style == 0) rows = Math.min(6, rows);
+            cardH = Math.min(availH, fixed + rows * rowHeight);
+
             if (style == 1) {
                 // Desktop Full Panel
                 cardW = Math.min(dp(1160), Math.round(screenW * 0.86f));
-                cardH = Math.min(availH - dp(16), Math.round(availH * 0.82f));
                 gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
                 bottomMargin = taskbarH + Math.max(dp(14), (availH - cardH) / 2);
             } else {
                 // Start Menu Popup (Windows style)
                 int cols = effectiveColumns();
-                int idealW = cols * Math.round(dp(100) * (iconScalePercent / 100f)) + dp(48);
+                int idealW = cols * Math.round(dp(104) * (iconScalePercent / 100f)) + dp(44);
                 int maxW = Math.min(dp(780), screenW - dp(28));
                 int minW = Math.min(dp(440), maxW);
                 cardW = Math.max(minW, Math.min(idealW, maxW));
-
-                int idealH = Math.round(availH * 0.72f);
-                cardH = Math.max(Math.min(dp(420), availH), Math.min(idealH, dp(680)));
 
                 int alignment = LauncherDexTaskbarHook.getTaskbarAlignmentForDisplay(displayId);
                 if (anchorRect != null && anchorRect[2] > 0) {
@@ -972,32 +966,51 @@ final class LauncherStartMenuOverlay {
             return lp;
         }
 
-        private TextView createPillButton(String label, View.OnClickListener click) {
-            TextView tv = new TextView(ctx);
-            tv.setText(label);
-            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f);
-            tv.setTypeface(Typeface.DEFAULT_BOLD);
-            tv.setPadding(dp(12), dp(6), dp(12), dp(6));
-            tv.setOnClickListener(click);
-            return tv;
+        private void addDivider() {
+            View divider = new View(ctx);
+            divider.setBackgroundColor(colorDivider);
+            panelCard.addView(divider, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
         }
 
-        private void addFooterShortcut(LinearLayout footer, String label, View.OnClickListener onClick) {
-            TextView btn = new TextView(ctx);
-            btn.setText(label);
-            btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-            btn.setTypeface(Typeface.DEFAULT_BOLD);
+        private TextView button(String label, View.OnClickListener click) {
+            TextView button = new TextView(ctx);
+            button.setText(label);
+            button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+            button.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            button.setTextColor(colorTextSecondary);
+            button.setSingleLine();
+            button.setGravity(Gravity.CENTER);
+            button.setMinHeight(dp(38));
+            button.setPadding(dp(12), 0, dp(12), 0);
+            button.setFocusable(true);
+            button.setOnClickListener(click);
+            applyRipple(button, null, dp(10));
+            return button;
+        }
+
+        private void setIcon(TextView button, Symbol symbol, int color) {
+            button.setCompoundDrawablePadding(dp(8));
+            button.setCompoundDrawablesRelativeWithIntrinsicBounds(
+                    new DrawerIcon(symbol, color, dp(18)), null, null, null);
+        }
+
+        private void addFooterShortcut(LinearLayout footer, Symbol symbol, String label,
+                View.OnClickListener onClick) {
+            TextView btn = button(label, onClick);
             btn.setTextColor(colorTextPrimary);
-            btn.setPadding(dp(11), dp(6), dp(11), dp(6));
-            GradientDrawable bg = new GradientDrawable();
-            bg.setColor(colorElevated);
-            bg.setCornerRadius(dp(9));
-            applyRipple(btn, bg, dp(9));
-            btn.setOnClickListener(onClick);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            lp.setMarginStart(dp(8));
-            footer.addView(btn, lp);
+            setIcon(btn, symbol, colorTextSecondary);
+            btn.setContentDescription(label);
+            btn.setTooltipText(symbol == Symbol.DEX
+                    ? (builtIn ? "DeX+ · Internal DeX" : "DeX+ · External DeX") : label);
+            footer.addView(btn);
+            // Retain the shortcuts as icon buttons on narrow screens and large font scales.
+            footer.addOnLayoutChangeListener((v, l, t, r, b, oldL, oldT, oldR, oldB) -> {
+                if (r - l == oldR - oldL) return;
+                boolean compact = r - l < dp(420) * ctx.getResources().getConfiguration().fontScale;
+                btn.setText(compact ? "" : label);
+                btn.setCompoundDrawablePadding(compact ? 0 : dp(8));
+            });
         }
 
         private void addFooterPowerButton(LinearLayout footer) {
@@ -1010,18 +1023,18 @@ final class LauncherStartMenuOverlay {
             }
             final GradientDrawable bg = new GradientDrawable();
             bg.setColor(colorElevated);
-            bg.setCornerRadius(dp(9));
-            applyRipple(btn, bg, dp(9));
+            bg.setCornerRadius(dp(20));
+            applyRipple(btn, bg, dp(20));
 
             final int defaultIconColor = colorTextPrimary;
             final int hoverIconColor = isDark ? 0xFFFCA5A5 : 0xFFDC2626;
             final int hoverBgColor = isDark ? 0x38EF4444 : 0x22DC2626;
-            final PowerIconDrawable iconDrawable = new PowerIconDrawable(defaultIconColor, dp(2));
+            final DrawerIcon iconDrawable = new DrawerIcon(Symbol.POWER, defaultIconColor, dp(19));
 
             ImageView iconIv = new ImageView(ctx);
             iconIv.setImageDrawable(iconDrawable);
             iconIv.setScaleType(ImageView.ScaleType.FIT_CENTER);
-            FrameLayout.LayoutParams iconLp = new FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER);
+            FrameLayout.LayoutParams iconLp = new FrameLayout.LayoutParams(dp(19), dp(19), Gravity.CENTER);
             btn.addView(iconIv, iconLp);
 
             btn.setOnHoverListener(new View.OnHoverListener() {
@@ -1050,7 +1063,7 @@ final class LauncherStartMenuOverlay {
                 }
             });
 
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(34), dp(30));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(38), dp(38));
             lp.setMarginStart(dp(8));
             footer.addView(btn, lp);
         }
@@ -1062,39 +1075,58 @@ final class LauncherStartMenuOverlay {
             v.setBackground(new RippleDrawable(ColorStateList.valueOf(colorRipple), content, mask));
         }
 
-        private void updateTabStyles() {
-            styleTabPill(tabAllBtn, activeTab == 0);
-            styleTabPill(tabPinnedBtn, activeTab == 1);
-            if (tabPinnedBtn != null) {
-                tabPinnedBtn.setText(pinnedKeys.isEmpty()
-                        ? "Pinned"
-                        : ("Pinned (" + pinnedKeys.size() + ")"));
-            }
-            if (sortToggleBtn != null) {
-                sortToggleBtn.setText(sortMode == 1 ? "Sort: Recent" : "Sort: A\u2013Z");
-                GradientDrawable bg = new GradientDrawable();
-                bg.setColor(colorElevated);
-                bg.setCornerRadius(dp(99));
-                applyRipple(sortToggleBtn, bg, dp(99));
-                sortToggleBtn.setTextColor(colorTextSecondary);
-            }
+        private void selectTab(int tab) {
+            if (activeTab == tab) return;
+            activeTab = tab;
+            prefs.edit().putInt(KEY_LAST_TAB, tab).apply();
+            rebuildFilteredList();
+            appGrid.setSelection(0);
         }
 
-        private void styleTabPill(TextView btn, boolean selected) {
-            if (btn == null) return;
-            GradientDrawable bg = new GradientDrawable();
-            bg.setCornerRadius(dp(99));
-            if (selected) {
-                bg.setColor(Color.argb(isDark ? 64 : 36,
-                        Color.red(colorAccent), Color.green(colorAccent), Color.blue(colorAccent)));
-                bg.setStroke(dp(1), Color.argb(120,
-                        Color.red(colorAccent), Color.green(colorAccent), Color.blue(colorAccent)));
-                btn.setTextColor(isDark ? 0xFF93C5FD : colorAccent);
+        private void updateTabStyles() {
+            boolean searching = !currentQuery.isEmpty();
+            int tabs = searching ? View.GONE : View.VISIBLE;
+            tabAllBtn.setVisibility(tabs);
+            tabPinnedBtn.setVisibility(tabs);
+            sortToggleBtn.setVisibility(tabs);
+            resultCount.setVisibility(searching ? View.VISIBLE : View.INVISIBLE);
+            if (searching) {
+                int count = filteredApps.size();
+                resultCount.setText(count + (count == 1 ? " result" : " results"));
             } else {
-                bg.setColor(colorElevated);
-                btn.setTextColor(colorTextSecondary);
+                styleTab(tabAllBtn, Symbol.APPS, activeTab == 0);
+                styleTab(tabPinnedBtn, Symbol.PIN, activeTab == 1);
+                sortToggleBtn.setText(sortMode == 1 ? "Recent" : "A–Z");
+                sortToggleBtn.setTooltipText(sortMode == 1 ? "Sort alphabetically" : "Sort by recent use");
             }
-            applyRipple(btn, bg, dp(99));
+            boolean clear = searchInput.length() != 0;
+            clearSearchBtn.setText(clear ? "" : "Esc");
+            clearSearchBtn.setContentDescription(clear ? "Clear search" : "Close app drawer");
+            clearSearchBtn.setCompoundDrawablesRelativeWithIntrinsicBounds(clear
+                    ? new DrawerIcon(Symbol.CLEAR, colorTextPrimary, dp(18)) : null, null, null, null);
+            clearSearchBtn.setPaddingRelative(clear ? dp(11) : 0, 0, 0, 0);
+            GradientDrawable key = new GradientDrawable();
+            key.setColor(colorElevated);
+            key.setCornerRadius(dp(8));
+            applyRipple(clearSearchBtn, key, dp(8));
+        }
+
+        private void styleTab(TextView btn, Symbol symbol, boolean selected) {
+            int tint = selected ? colorAccent : colorTextSecondary;
+            btn.setTextColor(tint);
+            btn.setSelected(selected);
+            setIcon(btn, symbol, tint);
+            LayerDrawable marker = null;
+            if (selected) {
+                GradientDrawable bar = new GradientDrawable();
+                bar.setColor(tint);
+                bar.setCornerRadius(dp(2));
+                marker = new LayerDrawable(new Drawable[]{bar});
+                marker.setLayerGravity(0, Gravity.BOTTOM | Gravity.FILL_HORIZONTAL);
+                marker.setLayerHeight(0, dp(3));
+                marker.setLayerInset(0, dp(10), 0, dp(10), 0);
+            }
+            applyRipple(btn, marker, dp(10));
         }
 
         boolean attach() {
@@ -1293,25 +1325,15 @@ final class LauncherStartMenuOverlay {
             filteredApps = next;
             adapter.notifyDataSetChanged();
 
-            if (footerBadgeTv != null) {
-                String scope = builtIn ? "Internal DeX" : "External DeX";
-                footerBadgeTv.setText(scope + " \u00B7 " + allApps.size() + " apps");
-            }
-            if (emptyStateTv != null) {
-                if (filteredApps.isEmpty()) {
-                    if (allApps.isEmpty()) {
-                        emptyStateTv.setText("Loading apps...");
-                    } else if (searchMode) {
-                        emptyStateTv.setText("No apps match \"" + currentQuery + "\"");
-                    } else if (activeTab == 1) {
-                        emptyStateTv.setText("No pinned apps yet.\nRight-click or long-press any app in All Apps to pin it here.");
-                    } else {
-                        emptyStateTv.setText("No apps found.");
-                    }
-                    emptyStateTv.setVisibility(View.VISIBLE);
-                } else {
-                    emptyStateTv.setVisibility(View.GONE);
-                }
+            footerCount.setText(allApps.size() + (allApps.size() == 1 ? " app" : " apps"));
+            emptyState.setVisibility(next.isEmpty() ? View.VISIBLE : View.GONE);
+            if (next.isEmpty() && !allApps.isEmpty()) {
+                Symbol symbol = searchMode ? Symbol.SEARCH : Symbol.PIN;
+                emptyTitle.setCompoundDrawablesWithIntrinsicBounds(null,
+                        new DrawerIcon(symbol, colorAccent, dp(34)), null, null);
+                emptyTitle.setText(searchMode ? "No matching apps" : "No pinned apps yet");
+                emptyAction.setText(searchMode ? "Clear search" : "Browse all apps");
+                emptyAction.setVisibility(View.VISIBLE);
             }
             updateTabStyles();
         }
@@ -1461,7 +1483,7 @@ final class LauncherStartMenuOverlay {
             divLp.bottomMargin = dp(4);
             menu.addView(div, divLp);
 
-            addMenuItem(menu, "Open", colorTextPrimary, new Runnable() {
+            addMenuItem(menu, Symbol.OPEN, "Open", colorTextPrimary, new Runnable() {
                 @Override
                 public void run() {
                     launchApp(entry);
@@ -1469,7 +1491,7 @@ final class LauncherStartMenuOverlay {
             });
 
             final boolean isPinned = pinnedKeys.contains(entry.flatKey);
-            addMenuItem(menu, isPinned ? "Unpin from Start" : "Pin to Start", colorTextPrimary, new Runnable() {
+            addMenuItem(menu, Symbol.PIN, isPinned ? "Unpin from Start" : "Pin to Start", colorTextPrimary, new Runnable() {
                 @Override
                 public void run() {
                     hideContextMenu();
@@ -1477,7 +1499,7 @@ final class LauncherStartMenuOverlay {
                 }
             });
 
-            addMenuItem(menu, "Add to Desktop", colorTextPrimary, new Runnable() {
+            addMenuItem(menu, Symbol.DEX, "Add to Desktop", colorTextPrimary, new Runnable() {
                 @Override
                 public void run() {
                     hideContextMenu();
@@ -1486,7 +1508,7 @@ final class LauncherStartMenuOverlay {
                 }
             });
 
-            addMenuItem(menu, "App Info", colorTextPrimary, new Runnable() {
+            addMenuItem(menu, Symbol.INFO, "App Info", colorTextPrimary, new Runnable() {
                 @Override
                 public void run() {
                     openAppInfo(entry);
@@ -1494,7 +1516,7 @@ final class LauncherStartMenuOverlay {
             });
 
             if (!entry.isSystemApp) {
-                addMenuItem(menu, "Uninstall", 0xFFEF4444, new Runnable() {
+                addMenuItem(menu, Symbol.REMOVE, "Uninstall", isDark ? 0xFFFF9B99 : 0xFFBF2634, new Runnable() {
                     @Override
                     public void run() {
                         uninstallApp(entry);
@@ -1502,7 +1524,7 @@ final class LauncherStartMenuOverlay {
                 });
             }
 
-            int menuW = dp(210);
+            int menuW = dp(228);
             menu.measure(
                     View.MeasureSpec.makeMeasureSpec(menuW, View.MeasureSpec.EXACTLY),
                     View.MeasureSpec.makeMeasureSpec(screenH, View.MeasureSpec.AT_MOST));
@@ -1559,7 +1581,7 @@ final class LauncherStartMenuOverlay {
             header.setPadding(dp(10), dp(4), dp(10), dp(8));
 
             ImageView pwrIcon = new ImageView(ctx);
-            pwrIcon.setImageDrawable(new PowerIconDrawable(isDark ? 0xFFF87171 : 0xFFDC2626, dp(2)));
+            pwrIcon.setImageDrawable(new DrawerIcon(Symbol.POWER, isDark ? 0xFFF87171 : 0xFFDC2626, dp(16)));
             LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(16), dp(16));
             iconLp.setMarginEnd(dp(8));
             header.addView(pwrIcon, iconLp);
@@ -1893,10 +1915,19 @@ final class LauncherStartMenuOverlay {
             }
         }
 
-        private void addMenuItem(LinearLayout menu, String label, int textColor, final Runnable action) {
+        private void addMenuItem(LinearLayout menu, String label, int textColor, Runnable action) {
+            addMenuItem(menu, null, label, textColor, action);
+        }
+
+        private void addMenuItem(LinearLayout menu, Symbol symbol, String label, int textColor, final Runnable action) {
             final TextView item = new TextView(ctx);
             item.setText(label);
             item.setTextColor(textColor);
+            if (symbol != null) {
+                setIcon(item, symbol, textColor == colorTextPrimary ? colorTextSecondary : textColor);
+                item.setCompoundDrawablePadding(dp(12));
+                item.setGravity(Gravity.CENTER_VERTICAL);
+            }
             item.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.2f);
             item.setPadding(dp(12), dp(9), dp(12), dp(9));
             final GradientDrawable hoverBg = new GradientDrawable();
@@ -1946,7 +1977,7 @@ final class LauncherStartMenuOverlay {
                 root = new LinearLayout(ctx);
                 root.setOrientation(LinearLayout.VERTICAL);
                 root.setGravity(Gravity.CENTER_HORIZONTAL);
-                root.setPadding(dp(6), dp(10), dp(6), dp(8));
+                root.setPadding(dp(4), dp(10), dp(4), dp(4));
 
                 bg = new GradientDrawable();
                 bg.setCornerRadius(dp(13));
@@ -1974,11 +2005,12 @@ final class LauncherStartMenuOverlay {
                 labelView = new TextView(ctx);
                 labelView.setTextColor(colorTextPrimary);
                 labelView.setGravity(Gravity.CENTER_HORIZONTAL);
+                labelView.setIncludeFontPadding(false);
                 labelView.setMaxLines(2);
                 labelView.setEllipsize(TextUtils.TruncateAt.END);
                 LinearLayout.LayoutParams lblLp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                lblLp.topMargin = dp(6);
+                lblLp.topMargin = dp(7);
                 root.addView(labelView, lblLp);
 
                 root.setOnHoverListener(new View.OnHoverListener() {
@@ -2042,8 +2074,14 @@ final class LauncherStartMenuOverlay {
 
             void bind(AppEntry entry) {
                 boundEntry = entry;
-                float sf = Math.max(0.70f, Math.min(1.30f, iconScalePercent / 100f));
-                int iconPx = Math.max(dp(32), Math.round(dp(48) * sf));
+                int iconPx = iconSize();
+                ViewGroup.LayoutParams tile = root.getLayoutParams();
+                if (tile == null) {
+                    root.setLayoutParams(new GridView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, rowHeight));
+                } else if (tile.height != rowHeight) {
+                    tile.height = rowHeight;
+                    root.setLayoutParams(tile);
+                }
                 ViewGroup iconWrap = (ViewGroup) iconView.getParent();
                 ViewGroup.LayoutParams wrapLp = iconWrap.getLayoutParams();
                 if (wrapLp != null && (wrapLp.width != iconPx || wrapLp.height != iconPx)) {
@@ -2052,8 +2090,9 @@ final class LauncherStartMenuOverlay {
                     iconWrap.setLayoutParams(wrapLp);
                 }
                 iconView.setImageDrawable(entry.icon);
+                root.setTooltipText(entry.label);
                 labelView.setText(entry.label);
-                labelView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f * Math.max(0.85f, Math.min(1.18f, sf)));
+                labelView.setTextSize(TypedValue.COMPLEX_UNIT_SP, labelSize());
                 boolean showPin = (activeTab == 0) && pinnedKeys.contains(entry.flatKey);
                 pinDot.setVisibility(showPin ? View.VISIBLE : View.GONE);
                 bg.setColor(Color.TRANSPARENT);
@@ -2092,52 +2131,4 @@ final class LauncherStartMenuOverlay {
         }
     }
 
-    private static final class PowerIconDrawable extends Drawable {
-        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final RectF arcBounds = new RectF();
-
-        PowerIconDrawable(int color, float strokeWidthPx) {
-            paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeCap(Paint.Cap.ROUND);
-            paint.setStrokeWidth(Math.max(1.5f, strokeWidthPx));
-            paint.setColor(color);
-        }
-
-        void setIconColor(int color) {
-            paint.setColor(color);
-            invalidateSelf();
-        }
-
-        @Override
-        public void draw(Canvas canvas) {
-            android.graphics.Rect b = getBounds();
-            float w = b.width();
-            float h = b.height();
-            float size = Math.min(w, h);
-            if (size <= 0f) return;
-            float cx = b.centerX();
-            float cy = b.centerY() + size * 0.04f;
-            float r = size * 0.37f;
-            arcBounds.set(cx - r, cy - r, cx + r, cy + r);
-            canvas.drawArc(arcBounds, -52f, 284f, false, paint);
-            canvas.drawLine(cx, cy - r * 1.18f, cx, cy - r * 0.12f, paint);
-        }
-
-        @Override
-        public void setAlpha(int alpha) {
-            paint.setAlpha(alpha);
-            invalidateSelf();
-        }
-
-        @Override
-        public void setColorFilter(ColorFilter colorFilter) {
-            paint.setColorFilter(colorFilter);
-            invalidateSelf();
-        }
-
-        @Override
-        public int getOpacity() {
-            return PixelFormat.TRANSLUCENT;
-        }
-    }
 }
