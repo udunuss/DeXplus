@@ -12,6 +12,11 @@
 Developed against MinsOS 1.2.3 (One UI 8.5) on a Galaxy Tab S7+. Other One UI versions or devices may differ.
 
 
+
+
+https://github.com/user-attachments/assets/542410d8-5528-46a6-bed8-1bd0786d6f27
+
+
 https://github.com/user-attachments/assets/0bc6eea5-ff93-4106-8765-adbae5f20b9d
 
 
